@@ -11,11 +11,20 @@
 
 import { HOUR, MIN, fmtClock } from './time.js';
 import { SyncError } from './sync.js';
+import { defaultStorage } from './store.js';
 
 /** How far ahead a sweet spot is worth announcing; the database refuses anything beyond 12 hours. */
 const HORIZON = 8 * HOUR;
 const RECHECK_MS = 5 * MIN;
 const SETUP_RETRY_MS = 10 * MIN;
+const INTENT_KEY = 'napberry:alerts:v1';
+const RECHECK_SOON_MS = 15_000;
+
+/** Is this push subscription made for the key the database gave out? (Unknown counts as yes.) */
+function sameKey(sub, wanted) {
+  const have = sub?.options?.applicationServerKey ? new Uint8Array(sub.options.applicationServerKey) : null;
+  return !have || (have.length === wanted.length && have.every((b, i) => b === wanted[i]));
+}
 
 /**
  * What to tell the family's phones. { action: 'set', fireAt, title, body } while she is awake and the
@@ -70,8 +79,34 @@ export function pushSupport({ win, nav }) {
  *                'ready'          everything is set up; this phone hasn't turned alerts on
  *                'on'             this phone gets alerts
  */
-export function createAlerts({ store, sync, predict, env = { win: globalThis.window, nav: globalThis.navigator }, now = () => Date.now(), debounce = 2000 }) {
+export function createAlerts({
+  store,
+  sync,
+  predict,
+  env = { win: globalThis.window, nav: globalThis.navigator },
+  storage = defaultStorage(),
+  now = () => Date.now(),
+  debounce = 2000,
+  readyTimeout = 5000, // how long to wait for the app's service worker before deciding nothing is known yet
+}) {
   const { win, nav } = env;
+  // Whether this phone was told to get alerts. It lets the app notice when the phone has quietly dropped
+  // them (and put them back, or say why) instead of just showing them as off.
+  const intended = () => {
+    try {
+      return JSON.parse(storage?.getItem(INTENT_KEY) ?? 'null')?.on === true;
+    } catch {
+      return false;
+    }
+  };
+  const remember = (on) => {
+    try {
+      if (on) storage?.setItem(INTENT_KEY, JSON.stringify({ on: true }));
+      else storage?.removeItem(INTENT_KEY);
+    } catch {
+      /* ignore */
+    }
+  };
   let state = { phase: 'checking', support: pushSupport(env), permission: win?.Notification?.permission ?? 'default', busy: false, message: '' };
   const listeners = new Set();
   const set = (patch) => {
@@ -84,13 +119,14 @@ export function createAlerts({ store, sync, predict, env = { win: globalThis.win
   let blockedUntil = 0; // the database script isn't installed: don't keep asking
   let urlSent = false; // the project address has been given to the database this session
   let started = false;
+  let retryTimer = null;
 
   async function registration() {
     if (!nav?.serviceWorker) return null;
     let timer;
     try {
       const giveUp = new Promise((resolve) => {
-        timer = setTimeout(() => resolve(null), 5000);
+        timer = setTimeout(() => resolve(null), readyTimeout);
       });
       return await Promise.race([nav.serviceWorker.ready, giveUp]);
     } catch {
@@ -124,16 +160,52 @@ export function createAlerts({ store, sync, predict, env = { win: globalThis.win
       sync.remote.pushSetUrl(sync.family, sync.projectUrl).catch(() => {});
     }
     if (!key) return set({ phase: 'needs-function', message: '' });
-    const reg = state.support === 'ok' ? await registration() : null;
-    const sub = reg ? await reg.pushManager.getSubscription().catch(() => null) : null;
-    if (sub && win.Notification.permission === 'granted') {
+    if (state.support !== 'ok') return set({ phase: 'ready', message: '' }); // the card says what this phone needs
+
+    const reg = await registration();
+    if (!reg) {
+      // The app's background part didn't answer in time. That says nothing about whether alerts are on, so
+      // don't show them as off because of it: keep what we last knew and look again shortly.
+      if (!retryTimer) {
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          refresh();
+        }, RECHECK_SOON_MS);
+        retryTimer.unref?.();
+      }
+      return set({ phase: intended() ? 'on' : 'ready', message: '' });
+    }
+
+    const permission = win.Notification.permission;
+    const wantedKey = urlBase64ToUint8Array(key);
+    let sub = await reg.pushManager.getSubscription().catch(() => null);
+    if (sub && !sameKey(sub, wantedKey)) {
+      await sub.unsubscribe().catch(() => {}); // made for an older key, so nothing sent now could reach it
+      sub = null;
+    }
+    if (!sub && intended() && permission === 'granted') {
+      // The phone dropped it (iPhones sometimes do) but notifications are still allowed: put it back quietly.
+      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: wantedKey }).catch(() => null);
+    }
+    if (sub && permission === 'granted') {
       // The database may have lost this phone (cleaned up, or the project was reset): say hello again.
       await sync.remote.pushSubscribe(sync.family, sub.toJSON()).catch(() => {});
-      set({ phase: 'on', message: '' });
+      remember(true);
+      set({ phase: 'on', permission, message: '' });
       scheduleSoon();
-    } else {
-      set({ phase: 'ready', message: '' });
+      return;
     }
+    set({
+      phase: 'ready',
+      permission,
+      message: !intended()
+        ? ''
+        : permission === 'granted'
+          ? "Nap alerts stopped on this phone, and Napberry couldn't turn them back on by itself. Tap Turn on to start them again."
+          : permission === 'denied'
+            ? "Notifications for Napberry are turned off in this phone's Settings, so alerts stopped. Turn them back on there (Settings, then Notifications, then Napberry), then tap Turn on."
+            : 'This phone stopped allowing notifications for Napberry, so alerts stopped. Tap Turn on and allow them again.',
+    });
   }
 
   async function enable() {
@@ -158,13 +230,13 @@ export function createAlerts({ store, sync, predict, env = { win: globalThis.win
       if (!reg) throw new Error('The app is not ready for notifications yet. Close it, open it again, and retry.');
       let sub = await reg.pushManager.getSubscription();
       const wanted = urlBase64ToUint8Array(key);
-      const have = sub?.options?.applicationServerKey ? new Uint8Array(sub.options.applicationServerKey) : null;
-      if (sub && have && (have.length !== wanted.length || have.some((b, i) => b !== wanted[i]))) {
+      if (sub && !sameKey(sub, wanted)) {
         await sub.unsubscribe(); // made for an older key
         sub = null;
       }
       sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: wanted });
       await sync.remote.pushSubscribe(sync.family, sub.toJSON());
+      remember(true);
       set({ phase: 'on', permission: 'granted', message: '' });
       last = null;
       scheduleSoon();
@@ -186,6 +258,7 @@ export function createAlerts({ store, sync, predict, env = { win: globalThis.win
         await sub.unsubscribe();
         await sync.remote.pushUnsubscribe(sync.family, endpoint).catch(() => {});
       }
+      remember(false);
       set({ phase: 'ready', message: '' });
     } catch (err) {
       set({ message: explain(err) });
