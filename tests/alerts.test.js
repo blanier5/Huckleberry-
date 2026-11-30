@@ -106,8 +106,9 @@ const memoryStorage = () => {
 };
 
 /** A phone with sync, an alerts controller and a stand-in for the browser's push API. */
-function phone(backend, { clock = at(2026, 10, 10, 8, 0), permission = 'granted', ios = false, standalone = true } = {}) {
+function phone(backend, { clock = at(2026, 10, 10, 8, 0), permission = 'granted', ios = false, standalone = true, swReady = true } = {}) {
   const storage = memoryStorage();
+  const alertsStorage = memoryStorage(); // what this phone remembers about its own alerts, across relaunches
   const p = { clock: { now: clock }, scenario: { mode: 'awake' } };
   p.store = createStore(storage, { clock: () => p.clock.now });
   p.sync = createSync({
@@ -152,7 +153,8 @@ function phone(backend, { clock = at(2026, 10, 10, 8, 0), permission = 'granted'
       requestPermission: async () => p.permission.value,
     },
   };
-  const nav = { serviceWorker: { ready: Promise.resolve(reg) }, userAgent: ios ? 'iPhone' : 'Chrome', standalone };
+  p.sw = { ready: swReady ? Promise.resolve(reg) : new Promise(() => {}) }; // never answers when swReady is false
+  const nav = { serviceWorker: p.sw, userAgent: ios ? 'iPhone' : 'Chrome', standalone };
 
   // The prediction is canned here (the predictor has its own tests); this checks the wiring.
   const predictStub = () => {
@@ -161,7 +163,9 @@ function phone(backend, { clock = at(2026, 10, 10, 8, 0), permission = 'granted'
       ? { mode: 'awake', awakeSince: t - 5 * MIN, next: { kind: 'nap', number: 2, bridge: false, earliest: t + 50 * MIN, at: t + 62 * MIN, latest: t + 74 * MIN } }
       : { mode: 'asleep' };
   };
-  p.alerts = createAlerts({ store: p.store, sync: p.sync, predict: predictStub, env: { win, nav }, debounce: 5 });
+  const build = (over = {}) => createAlerts({ store: p.store, sync: p.sync, predict: predictStub, env: { win, nav }, storage: alertsStorage, debounce: 5, readyTimeout: 30, ...over });
+  p.alerts = build();
+  p.relaunch = () => (p.alerts = build()); // close and reopen the app: same phone, same memory, fresh controller
   return p;
 }
 
@@ -357,4 +361,98 @@ test('a test alert goes out to every phone with alerts on, without disturbing th
   assert.equal(test.title, 'Napberry test alert');
   assert.ok(Math.abs(test.fire_at - Date.now()) < 10_000);
   assert.equal((await alertRow(backend, 'nap')).active, true, 'the real schedule is untouched');
+});
+
+/* ------------------------------------------------------------------ */
+/* Alerts that quietly stop: the phone notices, and puts them back     */
+/* ------------------------------------------------------------------ */
+
+async function phoneWithAlertsOn(opts) {
+  const backend = await createBackend({ push: true });
+  await installKeys(backend);
+  const { a } = await family(backend, opts);
+  await a.alerts.refresh();
+  await a.alerts.enable();
+  assert.equal(a.alerts.state.phase, 'on');
+  return { backend, a };
+}
+
+test('alerts stay on across closing and reopening the app', { skip }, async () => {
+  const { a } = await phoneWithAlertsOn();
+  const again = a.relaunch();
+  await again.refresh();
+  assert.equal(again.state.phase, 'on');
+  assert.equal(again.state.message, '');
+});
+
+test('the phone dropped its subscription but notifications are still allowed: it is put back by itself', { skip }, async () => {
+  const { backend, a } = await phoneWithAlertsOn();
+  a.subscription = null; // what an iPhone can do
+  await backend.admin('delete from public.naps_push_subs');
+  const again = a.relaunch();
+  await again.refresh();
+  assert.equal(again.state.phase, 'on', 'no longer shown as off');
+  assert.ok(a.subscription, 'subscribed again without anyone tapping');
+  assert.equal((await rows(backend, 'select 1 from public.naps_push_subs')).length, 1, 'and the database knows this phone again');
+});
+
+test('a subscription made for an old key is replaced quietly, so alerts do not just silently fail', { skip }, async () => {
+  const { a } = await phoneWithAlertsOn();
+  a.subscription = { endpoint: 'https://push.example.test/stale', options: { applicationServerKey: new Uint8Array(65).buffer }, toJSON: () => ({}), unsubscribe: async () => { a.subscription = null; } };
+  const again = a.relaunch();
+  await again.refresh();
+  assert.equal(again.state.phase, 'on');
+  assert.equal(a.subscription.endpoint, 'https://push.example.test/this-phone');
+  assert.deepEqual(new Uint8Array(a.subscription.options.applicationServerKey), urlBase64ToUint8Array(PUB));
+});
+
+test('notifications switched off in the phone settings: it says so instead of just looking off', { skip }, async () => {
+  const { a } = await phoneWithAlertsOn();
+  a.permission.value = 'denied';
+  a.subscription = null;
+  const again = a.relaunch();
+  await again.refresh();
+  assert.equal(again.state.phase, 'ready');
+  assert.match(again.state.message, /turned off in this phone's Settings.*Notifications.*Napberry/);
+  a.permission.value = 'default'; // the phone forgot the answer
+  await again.refresh();
+  assert.match(again.state.message, /stopped allowing notifications.*allow them again/);
+});
+
+test('a slow or missing background service is not mistaken for alerts being off', { skip }, async () => {
+  const { a } = await phoneWithAlertsOn();
+  a.sw.ready = new Promise(() => {}); // the app's background part does not answer
+  const again = a.relaunch();
+  await again.refresh();
+  assert.equal(again.state.phase, 'on', 'nothing is known, so it keeps showing what it last knew');
+  assert.equal(again.state.message, '');
+  // A phone that never turned alerts on is simply ready, with no scary message.
+  const backend = await createBackend({ push: true });
+  await installKeys(backend);
+  const { a: fresh } = await family(backend, { swReady: false });
+  await fresh.alerts.refresh();
+  assert.equal(fresh.alerts.state.phase, 'ready');
+  assert.equal(fresh.alerts.state.message, '');
+});
+
+test('turning alerts off on purpose is remembered, so nothing turns them back on', { skip }, async () => {
+  const { backend, a } = await phoneWithAlertsOn();
+  await a.alerts.disable();
+  assert.equal(a.alerts.state.phase, 'ready');
+  const again = a.relaunch();
+  await again.refresh();
+  assert.equal(again.state.phase, 'ready');
+  assert.equal(a.subscription, null, 'not quietly re-subscribed');
+  assert.equal((await rows(backend, 'select 1 from public.naps_push_subs')).length, 0);
+  assert.equal(again.state.message, '');
+});
+
+test('a phone that cannot get notifications at all (an iPhone not on the Home Screen) is not nagged', { skip }, async () => {
+  const backend = await createBackend({ push: true });
+  await installKeys(backend);
+  const { a } = await family(backend, { ios: true, standalone: false });
+  await a.alerts.refresh();
+  assert.equal(a.alerts.state.phase, 'ready');
+  assert.equal(a.alerts.state.support, 'ios-install');
+  assert.equal(a.alerts.state.message, '');
 });
