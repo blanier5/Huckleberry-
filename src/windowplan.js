@@ -1,0 +1,216 @@
+// Your own wake windows. Instead of learning her windows from the log, the family can set them
+// (wake window 1 after the morning wake-up, window 2 after nap 1, and so on, then a final window before
+// bed) and treat them as a short experiment: Napberry plans the day from them, recalculates after every
+// actual nap, and after the trial reviews how settling, nap length and mood went before suggesting any
+// change.
+//
+// The rules it follows (all of them come from the family's own plan):
+//   - the next sleep is her last wake plus the plan's window for that point in the day
+//   - aim for 4 naps; a fifth when naps run short, a sixth only when that is the better fit
+//   - an earlier bedtime beats a late bridge nap; a bridge nap, if needed, is 15-25 minutes
+//   - the sleep routine starts a set number of minutes before the predicted sleep time
+//   - a short nap does not shorten the next window on its own; only a nap she woke from fussy does
+//     (a little), and clear sleepy cues are acted on by starting the routine sooner
+//   - nothing here cuts a nap short or limits daytime sleep to reach a nap count
+//
+// Pure functions, like the rest of the planner.
+
+import { MIN, DAY, clamp } from './time.js';
+
+export const BRIDGE_LEN = 20; // a bridge nap is 15-25 minutes
+const MAX_NAPS = 10;
+const SHORT_NAP = 30; // minutes; only a nap this short that she woke from fussy shortens the next window
+const SHORTEN_BY = 10;
+
+/** How much each way the plan can miss its bedtime target costs, in "minutes" of badness. */
+const COST = {
+  early: 0.5, // an earlier bedtime is the gentler miss
+  late: 1.5,
+  tooEarly: 2, // earlier than the family said they would allow
+  bridge: 25,
+  missingNap: 40, // per nap fewer than 4
+  extraNap: [0, 0, 0, 0, 0, 20, 60, 120, 200, 300, 400], // by total naps in the day: a fifth is cheap, a sixth is not
+};
+
+export const DEFAULT_WINDOW_PLAN = {
+  windows: [90, 95, 100, 105, 105],
+  final: { min: 105, max: 120 },
+  lead: 10, // start the routine this many minutes before the predicted sleep
+  earlier: 60, // bedtime may land up to this many minutes before the target
+  trialDays: 3,
+};
+
+const hourOf = (ms) => {
+  const d = new Date(ms);
+  return d.getHours() + d.getMinutes() / 60;
+};
+
+/** The window (minutes awake) that comes after `napsDone` naps today: window 1 after waking, 2 after nap 1... */
+export const windowAfter = (plan, napsDone) => plan.windows[Math.min(napsDone, plan.windows.length - 1)];
+
+/**
+ * Plan from `t0` (when she woke) to bedtime.
+ *
+ *   napsDone    naps already taken today (0 after the morning wake-up)
+ *   bed         target bedtime (ms)
+ *   plan        the window plan (see DEFAULT_WINDOW_PLAN)
+ *   napLength   (hour) -> how long a nap starting then usually runs
+ *   prevLen / prevKind / prevMood   about the nap that just ended
+ *
+ * Returns the same kind of items as the learned planner (naps, then a bedtime) plus `routineAt`
+ * (when to start the routine), and `why` for the explanation.
+ */
+export function planByWindows({ t0, napsDone = 0, bed, plan, napLength, prevLen = null, prevKind = 'night', prevMood = null }) {
+  const lead = plan.lead * MIN;
+  const earliestBed = bed - plan.earlier * MIN;
+
+  const simulate = (total, bridge) => {
+    let t = t0;
+    const naps = [];
+    for (let j = napsDone; j < total; j++) {
+      let window = windowAfter(plan, j);
+      // A short nap does not shorten the next window by itself. Only one she woke fussy from does, a little.
+      if (j === napsDone && prevKind === 'nap' && prevLen != null && prevLen < SHORT_NAP && prevMood === 'fussy') {
+        window = Math.max(60, window - SHORTEN_BY);
+      }
+      const at = t + window * MIN;
+      const isLast = j === total - 1;
+      const len = isLast && bridge ? BRIDGE_LEN : napLength(hourOf(at));
+      naps.push({
+        kind: 'nap',
+        number: j + 1,
+        at,
+        end: at + len * MIN,
+        len,
+        window,
+        natural: windowAfter(plan, j),
+        routineAt: at - lead,
+        bridge: isLast && bridge,
+      });
+      t = at + len * MIN;
+    }
+    return { naps, finalWake: t };
+  };
+
+  const evaluate = (total, bridge) => {
+    const sim = simulate(total, bridge);
+    const bedMin = sim.finalWake + plan.final.min * MIN;
+    const bedMax = sim.finalWake + plan.final.max * MIN;
+    const at = clamp(bed, bedMin, bedMax);
+    const offset = (at - bed) / MIN;
+    let cost = offset < 0 ? COST.early * -offset : COST.late * offset;
+    if (at < earliestBed) cost += (COST.tooEarly * (earliestBed - at)) / MIN;
+    cost += COST.extraNap[Math.min(total, MAX_NAPS)] ?? 400;
+    cost += COST.missingNap * Math.max(0, 4 - total);
+    if (bridge) cost += COST.bridge;
+    return { total, bridge, sim, at, offset, cost, bedMin, bedMax };
+  };
+
+  let best = null;
+  const from = napsDone;
+  const to = Math.min(MAX_NAPS, Math.max(napsDone, 4) + 3);
+  for (let total = from; total <= to; total++) {
+    for (const bridge of total > napsDone ? [false, true] : [false]) {
+      const c = evaluate(total, bridge);
+      if (!best || c.cost < best.cost - 1e-9) best = c; // a tie goes to fewer naps, and to no bridge nap
+    }
+  }
+
+  const items = [
+    ...best.sim.naps,
+    {
+      kind: 'bedtime',
+      at: best.at,
+      desired: bed,
+      offset: best.offset,
+      window: (best.at - best.sim.finalWake) / MIN,
+      natural: plan.final.min,
+      routineAt: best.at - lead,
+    },
+  ];
+  return {
+    items,
+    ok: true,
+    tooLate: false,
+    windowPct: 0,
+    landing: best.at,
+    overshoot: best.offset,
+    why: { totalNaps: best.total, bridge: best.bridge, offset: best.offset, finalWake: best.sim.finalWake, bedMin: best.bedMin, bedMax: best.bedMax },
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* The trial                                                           */
+/* ------------------------------------------------------------------ */
+
+/**
+ * How the trial is going, and (only once it is over) what the numbers suggest.
+ *
+ *   day       which day of the trial it is (1-based, capped at its length)
+ *   finished  the trial period has passed
+ *   stats     naps, average length, share of short naps, how she settled, how she woke, and how close the
+ *             actual wake windows were to the plan
+ *   advice    [] while the trial is running; after it, what to try next (general guidance, never automatic)
+ */
+export function evaluateWindowPlan({ sleeps, plan, now }) {
+  const days = plan.trialDays ?? 3;
+  const startedAt = plan.startedAt ?? now;
+  const day = clamp(Math.floor((now - startedAt) / DAY) + 1, 1, days);
+  const finished = now - startedAt >= days * DAY;
+  const endsAt = startedAt + days * DAY;
+
+  const done = sleeps.filter((s) => s.end != null && s.end > s.start).sort((a, b) => a.start - b.start);
+  const naps = [];
+  for (let i = 0; i < done.length; i++) {
+    const s = done[i];
+    if (s.kind !== 'nap' || s.start < startedAt || s.start >= endsAt) continue;
+    const prev = done[i - 1];
+    const windowMin = prev ? (s.start - prev.end) / MIN : null;
+    naps.push({ len: (s.end - s.start) / MIN, settle: s.flags?.settle ?? 0, mood: s.flags?.mood ?? null, windowMin });
+  }
+
+  const mean = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
+  const recordedMood = naps.filter((n) => n.mood);
+  const stats = {
+    naps: naps.length,
+    avgLen: mean(naps.map((n) => n.len)),
+    shortShare: naps.length ? naps.filter((n) => n.len < SHORT_NAP).length / naps.length : null,
+    settle: {
+      easy: naps.filter((n) => n.settle === 0).length,
+      slow: naps.filter((n) => n.settle === 1).length,
+      failed: naps.filter((n) => n.settle === 2).length,
+    },
+    mood: { happy: recordedMood.filter((n) => n.mood === 'happy').length, fussy: recordedMood.filter((n) => n.mood === 'fussy').length, unrecorded: naps.length - recordedMood.length },
+    avgWindow: mean(naps.map((n) => n.windowMin).filter((w) => w != null && w >= 20 && w <= 240)),
+  };
+
+  const advice = [];
+  if (finished) {
+    if (stats.naps < 6) {
+      advice.push('Fewer than 6 naps were logged in the trial, which is too few to judge. Keep these windows for another 3 days, and tap "How did it go?" after naps.');
+    } else if (recordedMood.length < stats.naps / 2) {
+      advice.push(`Only ${recordedMood.length} of ${stats.naps} naps have a note on how she woke, so the review can't tell whether windows are working. Tap "How did it go?" after each nap for the next 3 days, and keep these windows.`);
+    } else {
+      const hardShare = stats.settle.slow + stats.settle.failed ? (stats.settle.slow + stats.settle.failed) / stats.naps : 0;
+      const fussyShare = recordedMood.length ? stats.mood.fussy / recordedMood.length : null;
+      const avg = stats.avgLen;
+      if (hardShare >= 0.5) {
+        if (avg < 35 || (fussyShare ?? 0) >= 0.4) {
+          advice.push('Settling was hard, naps were short and she was not always happy waking. She may be getting overtired before sleep, so you could try each window about 5 minutes shorter for the next 3 days.');
+        } else if (avg >= 45 && (fussyShare ?? 0) < 0.25) {
+          advice.push('Settling was hard even though naps were good and she woke happy. She may not be tired enough yet when the routine starts, so you could try each window about 5 minutes longer for the next 3 days.');
+        } else {
+          advice.push('Settling was hard and the naps and moods were mixed, so there is no clear direction. Keep these windows another 3 days, and start the routine sooner when she shows clear sleepy cues.');
+        }
+      } else if (avg >= 40) {
+        advice.push('Settling was mostly easy and naps were a good length. These windows are working, so keep them.');
+      } else {
+        advice.push('Settling was mostly easy, but naps were short (about ' + Math.round(avg) + ' minutes). The windows look fine; short naps at this age often lengthen on their own, and a fifth nap covers the day meanwhile.');
+      }
+    }
+    if (stats.avgWindow != null && Math.abs(stats.avgWindow - mean(plan.windows)) > 15) {
+      advice.push(`Her actual windows averaged about ${Math.round(stats.avgWindow)} minutes against a plan averaging ${Math.round(mean(plan.windows))}, so the plan was not followed closely and the results may say less than they seem to.`);
+    }
+  }
+  return { day, days, finished, startedAt, endsAt, stats, advice };
+}

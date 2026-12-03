@@ -1,0 +1,311 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { planByWindows, evaluateWindowPlan, windowAfter, DEFAULT_WINDOW_PLAN, BRIDGE_LEN } from '../src/windowplan.js';
+import { predict } from '../src/predict.js';
+import { planAlert } from '../src/alerts.js';
+import { cleanSettings, cleanSettingsPatch, cleanFlags } from '../src/settings.js';
+import { createStore } from '../src/store.js';
+import { MIN, HOUR, DAY } from '../src/time.js';
+import { at } from './helpers.js';
+
+const D = (h, m = 0) => at(2026, 12, 3, h, m);
+const BED = D(20);
+const clock = (ms) => new Date(ms).toTimeString().slice(0, 5);
+const PLAN = { ...DEFAULT_WINDOW_PLAN, startedAt: D(0) };
+const plan = (args) => planByWindows({ plan: PLAN, bed: BED, napLength: () => 45, ...args });
+const naps = (p) => p.items.filter((i) => i.kind === 'nap');
+const bedOf = (p) => p.items.at(-1);
+const times = (p) => naps(p).map((n) => clock(n.at));
+
+test('the plan is the one asked for: 90, 95, 100, 105, 105 then a final 105 to 120', () => {
+  assert.deepEqual(DEFAULT_WINDOW_PLAN.windows, [90, 95, 100, 105, 105]);
+  assert.deepEqual(DEFAULT_WINDOW_PLAN.final, { min: 105, max: 120 });
+  assert.equal(DEFAULT_WINDOW_PLAN.lead, 10, 'the routine starts 10 minutes before');
+  assert.equal(DEFAULT_WINDOW_PLAN.trialDays, 3);
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 9].map((k) => windowAfter(DEFAULT_WINDOW_PLAN, k)), [90, 95, 100, 105, 105, 105, 105, 105], 'after the fifth it stays at the last one');
+});
+
+test('from a 7:30 wake with hour-long naps: four naps on the plan windows, bedtime on the 8:00 target', () => {
+  const p = plan({ t0: D(7, 30), napLength: () => 60 });
+  assert.deepEqual(times(p), ['09:00', '11:35', '14:15', '17:00'], '7:30 + 90, then + 95, + 100, + 105 after each nap');
+  assert.deepEqual(naps(p).map((n) => n.window), [90, 95, 100, 105]);
+  assert.equal(naps(p).length, 4);
+  assert.equal(clock(bedOf(p).at), '20:00');
+  assert.ok(bedOf(p).window >= 105 && bedOf(p).window <= 120, 'a final window of 105 to 120 minutes');
+  assert.ok(naps(p).every((n) => !n.bridge));
+});
+
+test('short naps make it five; a sixth is not the default', () => {
+  const short = plan({ t0: D(7, 30), napLength: () => 30 });
+  assert.equal(naps(short).length, 5, 'five when naps run short');
+  assert.equal(clock(bedOf(short).at), '20:00');
+  for (const len of [15, 20, 25, 30, 35, 40]) {
+    assert.ok(naps(plan({ t0: D(7, 30), napLength: () => len })).length <= 5, `${len}-minute naps never need a sixth from the morning`);
+  }
+  for (const len of [50, 60, 75]) {
+    assert.equal(naps(plan({ t0: D(7, 30), napLength: () => len })).length, 4, `${len}-minute naps: four`);
+  }
+});
+
+test('a sixth nap appears only when five are already done and the day is still young', () => {
+  const p = plan({ t0: D(15, 30), napsDone: 5, napLength: () => 30, prevKind: 'nap', prevLen: 30 });
+  assert.equal(naps(p).length, 1);
+  assert.equal(naps(p)[0].number, 6);
+  assert.equal(clock(naps(p)[0].at), '17:15', 'window 6 stays at the last value, 105');
+  assert.ok(Math.abs(bedOf(p).offset) <= 20, 'and bedtime lands near the target');
+  // Five naps done and it is already late in the day: no sixth, bedtime comes early.
+  const late = plan({ t0: D(17, 45), napsDone: 5, napLength: () => 30, prevKind: 'nap', prevLen: 30 });
+  assert.equal(naps(late).length, 0);
+});
+
+test('an earlier bedtime is preferred to a late bridge nap', () => {
+  const p = plan({ t0: D(7, 30), napLength: () => 45 });
+  assert.equal(naps(p).length, 4);
+  assert.ok(naps(p).every((n) => !n.bridge), 'no bridge nap');
+  assert.equal(clock(bedOf(p).at), '19:00');
+  assert.equal(Math.round(bedOf(p).offset), -60);
+  // Four naps are done and she woke at 5:30: no late nap, bedtime comes early instead.
+  const late = plan({ t0: D(17, 30), napsDone: 4, napLength: () => 40, prevKind: 'nap', prevLen: 40 });
+  assert.equal(naps(late).length, 0);
+  assert.ok(bedOf(late).offset < 0 && clock(bedOf(late).at) === '19:30');
+});
+
+test('a bridge nap, when there is one, is 15 to 25 minutes', () => {
+  assert.ok(BRIDGE_LEN >= 15 && BRIDGE_LEN <= 25);
+  let seen = 0;
+  for (const len of [30, 35, 40, 45, 50, 60, 75, 90]) {
+    for (const t0 of [D(7, 30), D(8, 15), D(9, 35), D(14), D(16, 30)]) {
+      const p = plan({ t0, napsDone: t0 < D(10) ? (t0 < D(8, 30) ? 0 : 1) : t0 < D(15) ? 3 : 4, napLength: () => len, prevKind: 'nap', prevLen: len });
+      for (const n of naps(p).filter((x) => x.bridge)) {
+        seen++;
+        assert.ok(n.len >= 15 && n.len <= 25, `${len}m naps from ${clock(t0)}: bridge of ${n.len}`);
+        assert.equal(n, naps(p).at(-1), 'only the last nap can be a bridge nap');
+      }
+    }
+  }
+  assert.ok(seen > 0, 'the cases above do include bridge naps');
+});
+
+test('the schedule is recalculated from each actual nap, using the window for that point in the day', () => {
+  // Nap 1 ended at 9:50 (a long one): the next window is window 2 (95) from the real wake time.
+  const afterOne = plan({ t0: D(9, 50), napsDone: 1, napLength: () => 45, prevKind: 'nap', prevLen: 80 });
+  assert.equal(clock(naps(afterOne)[0].at), '11:25');
+  assert.equal(naps(afterOne)[0].number, 2);
+  // Nap 3 ended at 2:20: window 4 (105).
+  const afterThree = plan({ t0: D(14, 20), napsDone: 3, napLength: () => 45, prevKind: 'nap', prevLen: 45 });
+  assert.equal(clock(naps(afterThree)[0].at), '16:05');
+  // After nap 4: window 5 (105).
+  const afterFour = plan({ t0: D(15, 40), napsDone: 4, napLength: () => 30, prevKind: 'nap', prevLen: 30 });
+  assert.equal(clock(naps(afterFour)[0].at), '17:25');
+  assert.equal(naps(afterFour)[0].number, 5);
+});
+
+test('a short nap does not shorten the next window on its own; one she woke fussy from shortens it a little', () => {
+  const base = plan({ t0: D(9, 30), napsDone: 1, prevKind: 'nap', prevLen: 40 });
+  const shortHappy = plan({ t0: D(9, 30), napsDone: 1, prevKind: 'nap', prevLen: 15, prevMood: 'happy' });
+  const shortUnknown = plan({ t0: D(9, 30), napsDone: 1, prevKind: 'nap', prevLen: 15 });
+  const shortFussy = plan({ t0: D(9, 30), napsDone: 1, prevKind: 'nap', prevLen: 15, prevMood: 'fussy' });
+  const first = (p) => naps(p)[0].window;
+  assert.equal(first(shortHappy), 95);
+  assert.equal(first(shortUnknown), 95);
+  assert.equal(first(base), 95);
+  assert.equal(first(shortFussy), 85, 'only 10 minutes, and only after a fussy wake');
+  const longFussy = plan({ t0: D(9, 30), napsDone: 1, prevKind: 'nap', prevLen: 50, prevMood: 'fussy' });
+  assert.equal(first(longFussy), 95, 'a long nap she woke fussy from is not shortened either');
+});
+
+test('the routine starts 10 minutes before every predicted sleep, naps and bedtime', () => {
+  const p = plan({ t0: D(7, 30), napLength: () => 60 });
+  for (const item of p.items) assert.equal((item.at - item.routineAt) / MIN, 10);
+  const wider = planByWindows({ plan: { ...PLAN, lead: 15 }, bed: BED, t0: D(7, 30), napLength: () => 60 });
+  for (const item of wider.items) assert.equal((item.at - item.routineAt) / MIN, 15);
+});
+
+test('nothing here shortens a nap or limits sleep: long naps just push the day later and bedtime follows', () => {
+  const p = plan({ t0: D(7, 30), napLength: () => 100 });
+  assert.ok(naps(p).filter((n) => !n.bridge).every((n) => n.len === 100));
+  assert.ok(naps(p).length >= 3);
+});
+
+/* ------------------------------------------------------------------ */
+/* Through predict()                                                   */
+/* ------------------------------------------------------------------ */
+
+const BABY = { name: 'Scottie', birth: at(2026, 8, 1) }; // 4 months
+const nap = (start, end, flags) => ({ id: `${start}`, start, end, kind: 'nap', notes: '', ...(flags ? { flags } : {}) });
+const night = { id: 'n', start: D(7, 30) - 11 * HOUR, end: D(7, 30), kind: 'night', notes: '' };
+const SETTINGS = { bedtime: '20:00', wake: { time: '07:30', range: 30 }, windowPlan: PLAN };
+const run = (sleeps, now, settings = SETTINGS) => predict({ sleeps: [night, ...sleeps], baby: BABY, settings, now });
+
+test('predict plans from the family windows: first nap 90 minutes after the 7:30 wake, routine 10 minutes before', () => {
+  const p = run([], D(7, 40));
+  assert.equal(p.mode, 'awake');
+  assert.equal(clock(p.next.at), '09:00');
+  assert.equal(clock(p.next.routineAt), '08:50');
+  assert.equal(p.next.earliest, p.next.routineAt, 'the alert and the sweet spot start at the routine');
+  assert.equal(p.windowPlan.lead, 10);
+  assert.ok(p.reasons[0].includes("Your plan's wake window 1 is 1h 30m"), p.reasons[0]);
+  assert.ok(p.reasons.some((r) => /experiment/.test(r)));
+  assert.equal(p.next.number, 1);
+});
+
+test('predict recalculates after the actual nap and says a short nap did not shorten the window', () => {
+  const p = run([nap(D(9), D(9, 15))], D(9, 20));
+  assert.equal(clock(p.next.at), '10:50', 'wake window 2 is 95 minutes from the actual 9:15 wake');
+  assert.ok(p.reasons.some((r) => /short \(15m\), but nothing says she woke upset/.test(r)), p.reasons.join('\n'));
+  const happy = run([nap(D(9), D(9, 15), { mood: 'happy' })], D(9, 20));
+  assert.ok(happy.reasons.some((r) => /she woke happy/.test(r)));
+  assert.equal(clock(happy.next.at), '10:50');
+  const fussy = run([nap(D(9), D(9, 15), { mood: 'fussy' })], D(9, 20));
+  assert.equal(clock(fussy.next.at), '10:40');
+  assert.ok(fussy.reasons[0].includes('shortened by 10m because the last nap was short and she woke fussy'));
+});
+
+test('asleep: the nap is never cut short and nobody is asked to wake her', () => {
+  const asleep = [nap(D(9), D(9, 40)), { id: 'o', start: D(17, 30), end: null, kind: 'nap', notes: '' }];
+  for (const now of [D(17, 50), D(19, 0), D(20, 30)]) {
+    const p = run(asleep, now);
+    assert.equal(p.mode, 'asleep');
+    assert.equal(p.wakeBy, null);
+    assert.ok(!p.notes.some((n) => /wake her by|Wake by/i.test(n)), p.notes.join(' / '));
+    assert.ok(p.expectedWake >= now, 'planned from when she wakes');
+    assert.ok(p.after.length >= 1 && p.after.at(-1).kind === 'bedtime');
+  }
+  assert.ok(run(asleep, D(19, 0)).notes.some((n) => /sleeping past the usual.*nothing is cut short/.test(n)));
+});
+
+test('without a window plan nothing changes: the learned planner is used', () => {
+  const off = run([nap(D(9), D(9, 40))], D(9, 45), { bedtime: '20:00' });
+  assert.equal(off.windowPlan, null);
+  assert.ok(off.next.routineAt === undefined);
+  assert.ok(!off.reasons.some((r) => /Your plan's wake window/.test(r)));
+});
+
+test('the alert is for starting the routine, a little before sleep', () => {
+  const p = run([nap(D(9), D(9, 35))], D(9, 40));
+  const alert = planAlert({ prediction: p, baby: BABY, now: D(9, 40) });
+  assert.equal(alert.action, 'set');
+  assert.equal(alert.fireAt, Math.round(p.next.routineAt / MIN) * MIN);
+  assert.equal(alert.title, "Time to start Scottie's nap routine");
+  assert.equal(alert.body, 'Nap 2: start the routine now, and expect sleep around 11:10 AM. Scottie woke at 9:35 AM.');
+});
+
+/* ------------------------------------------------------------------ */
+/* Settings                                                            */
+/* ------------------------------------------------------------------ */
+
+test('the plan is validated: odd values turn it off rather than being guessed at', () => {
+  assert.equal(cleanSettings({ bedtime: '20:00' }).windowPlan, null, 'off for settings from before it existed');
+  const good = cleanSettingsPatch({ windowPlan: { windows: [90, 95, 100, 105, 105], final: { min: 105, max: 120 }, startedAt: D(8) } }).windowPlan;
+  assert.deepEqual(good, { windows: [90, 95, 100, 105, 105], final: { min: 105, max: 120 }, lead: 10, earlier: 60, trialDays: 3, startedAt: D(8) });
+  const bad = [
+    { windows: [90, 95], final: { min: 105, max: 120 } },
+    { windows: [90, 95, 100, 105, 105, 105, 105], final: { min: 105, max: 120 } },
+    { windows: [90, 'x', 100], final: { min: 105, max: 120 } },
+    { windows: [10, 95, 100], final: { min: 105, max: 120 } },
+    { windows: [90, 95, 100], final: { min: 120, max: 105 } },
+    { windows: [90, 95, 100], final: {} },
+    { windows: [90, 95, 100], final: { min: 105, max: 120 }, lead: 90 },
+    'plan',
+    null,
+  ];
+  for (const raw of bad) assert.equal(cleanSettingsPatch({ windowPlan: raw }).windowPlan, null, JSON.stringify(raw));
+  assert.deepEqual(cleanFlags({ mood: 'happy', settle: 1 }), { settle: 1, mood: 'happy' });
+  assert.equal(cleanFlags({ mood: 'angry' }), undefined);
+});
+
+const memoryStorage = () => {
+  const data = new Map();
+  return { getItem: (k) => data.get(k) ?? null, setItem: (k, v) => data.set(k, String(v)), removeItem: (k) => data.delete(k) };
+};
+
+test('the plan and the mood notes are saved and synced like the other settings', () => {
+  const t = { now: D(8) };
+  const store = createStore(memoryStorage(), { clock: () => t.now });
+  store.setBaby({ name: 'Scottie', birth: BABY.birth });
+  store.setSettings({ windowPlan: PLAN, bedtime: '20:00', wake: { time: '07:30', range: 30 } });
+  assert.deepEqual(store.state.settings.windowPlan, PLAN);
+  assert.deepEqual(store.pendingSnapshot().profile.settings.windowPlan, PLAN);
+  const s = store.startSleep('nap', D(9));
+  t.now = D(9, 30);
+  store.endSleep(t.now);
+  store.updateSleep(s.id, { flags: { mood: 'fussy', settle: 2 } });
+  assert.deepEqual(store.pendingSnapshot().sleeps.find((x) => x.id === s.id).flags, { settle: 2, mood: 'fussy' });
+  store.ackPending(store.pendingSnapshot());
+  const stamp = store.state.profileAt;
+  store.applyRemote({ profile: { baby: { name: 'Scottie', birth: BABY.birth }, settings: { bedtime: '20:00' }, updatedAt: stamp + 5 } });
+  assert.deepEqual(store.state.settings.windowPlan, PLAN, 'a phone that does not know about it leaves it alone');
+  store.applyRemote({ profile: { baby: { name: 'Scottie', birth: BABY.birth }, settings: { windowPlan: null }, updatedAt: stamp + 9 } });
+  assert.equal(store.state.settings.windowPlan, null, 'turning it off on one phone turns it off on the other');
+});
+
+/* ------------------------------------------------------------------ */
+/* The trial                                                           */
+/* ------------------------------------------------------------------ */
+
+function trialNaps(startedAt, rows) {
+  // rows: [dayOffset, startHour, lengthMinutes, flags]
+  const out = [];
+  let prevEnd = null;
+  rows.forEach(([day, hour, len, flags], i) => {
+    const start = startedAt + day * DAY + hour * HOUR;
+    out.push({ id: `t${i}`, start, end: start + len * MIN, kind: 'nap', notes: '', ...(flags ? { flags } : {}) });
+    prevEnd = start + len * MIN;
+  });
+  return out;
+}
+const DAYROWS = (len, flags) => [0, 1, 2].flatMap((d) => [[d, 9, len, flags], [d, 11.5, len, flags], [d, 14, len, flags], [d, 16.5, len, flags]]);
+
+test('during the trial it says which day it is and holds back advice', () => {
+  const sleeps = trialNaps(D(0), DAYROWS(40).slice(0, 4));
+  const day1 = evaluateWindowPlan({ sleeps, plan: PLAN, now: D(18) });
+  assert.equal(day1.day, 1);
+  assert.equal(day1.finished, false);
+  assert.deepEqual(day1.advice, [], 'no recommendations until the 3 days are over');
+  assert.equal(evaluateWindowPlan({ sleeps, plan: PLAN, now: D(0) + 26 * HOUR }).day, 2);
+  assert.equal(evaluateWindowPlan({ sleeps, plan: PLAN, now: D(0) + 50 * HOUR }).day, 3);
+  assert.equal(day1.stats.naps, 4);
+});
+
+test('after 3 days: hard settling with short naps and fussy wakes suggests slightly shorter windows', () => {
+  const sleeps = trialNaps(D(0), DAYROWS(28, { settle: 2, mood: 'fussy' }));
+  const r = evaluateWindowPlan({ sleeps, plan: PLAN, now: D(0) + 3 * DAY + HOUR });
+  assert.equal(r.finished, true);
+  assert.equal(r.stats.naps, 12);
+  assert.equal(Math.round(r.stats.avgLen), 28);
+  assert.equal(r.stats.settle.failed, 12);
+  assert.match(r.advice[0], /overtired.*5 minutes shorter/);
+});
+
+test('after 3 days: hard settling with good naps and happy wakes suggests slightly longer windows', () => {
+  const sleeps = trialNaps(D(0), DAYROWS(55, { settle: 1, mood: 'happy' }));
+  const r = evaluateWindowPlan({ sleeps, plan: PLAN, now: D(0) + 3 * DAY + HOUR });
+  assert.match(r.advice[0], /not be tired enough.*5 minutes longer/);
+});
+
+test('after 3 days: easy settling and good naps means keep the windows', () => {
+  const sleeps = trialNaps(D(0), DAYROWS(50, { mood: 'happy' }));
+  const r = evaluateWindowPlan({ sleeps, plan: PLAN, now: D(0) + 3 * DAY + HOUR });
+  assert.match(r.advice[0], /working, so keep them/);
+  assert.equal(r.stats.mood.happy, 12);
+});
+
+test('after 3 days: too little data, or no mood notes, means no recommendation to change anything', () => {
+  const few = evaluateWindowPlan({ sleeps: trialNaps(D(0), DAYROWS(40).slice(0, 4)), plan: PLAN, now: D(0) + 3 * DAY + HOUR });
+  assert.match(few.advice[0], /Fewer than 6 naps/);
+  const noMood = evaluateWindowPlan({ sleeps: trialNaps(D(0), DAYROWS(40, { settle: 2 })), plan: PLAN, now: D(0) + 3 * DAY + HOUR });
+  assert.match(noMood.advice[0], /have a note on how she woke/);
+  assert.ok(!/shorter|longer/.test(noMood.advice[0]), 'it does not suggest a change without mood data');
+});
+
+test('only naps inside the trial count, and the actual windows are compared with the plan', () => {
+  const before = trialNaps(D(0) - 2 * DAY, [[0, 9, 40], [0, 11, 40]]);
+  const inside = trialNaps(D(0), DAYROWS(45, { mood: 'happy' }));
+  const r = evaluateWindowPlan({ sleeps: [...before, ...inside], plan: PLAN, now: D(0) + 3 * DAY + HOUR });
+  assert.equal(r.stats.naps, 12);
+  assert.ok(r.stats.avgWindow != null);
+  // Windows here are about 105 minutes against a plan averaging 99, so it is close enough to say nothing about it.
+  assert.equal(r.advice.length, 1);
+  const drifted = evaluateWindowPlan({ sleeps: trialNaps(D(0), [0, 1, 2].flatMap((d) => [[d, 9, 45, { mood: 'happy' }], [d, 13, 45, { mood: 'happy' }], [d, 17, 45, { mood: 'happy' }]])), plan: PLAN, now: D(0) + 3 * DAY + HOUR });
+  assert.ok(drifted.advice.some((a) => /not followed closely/.test(a)));
+});

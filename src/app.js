@@ -7,6 +7,8 @@ import { PRIORITIES } from './planner.js';
 import { PACES, RANGES, DEFAULT_PACE, recentBedtime, recentWake } from './shift.js';
 import { REASONS, SETTLE_LABELS, activeRecovery, reasonLabels } from './recovery.js';
 import { createAlerts } from './alerts.js';
+import { DEFAULT_WINDOW_PLAN, evaluateWindowPlan } from './windowplan.js';
+import { cleanSettingsPatch } from './settings.js';
 import {
   MIN,
   startOfDay,
@@ -138,6 +140,7 @@ function sleepTags(s) {
   if (s.flags?.early) tags.push('fell asleep early');
   if (SETTLE_LABELS[s.flags?.settle]) tags.push(SETTLE_LABELS[s.flags.settle]);
   if (s.flags?.cut) tags.push('cut short');
+  if (s.flags?.mood) tags.push(`woke ${s.flags.mood}`);
   return tags.map((t) => ` · ${t}`).join('');
 }
 
@@ -160,15 +163,23 @@ function planRows(items) {
         const off = Math.round(i.offset);
         const note =
           Math.abs(off) >= 10 ? `Target ${fmtClock(i.desired)}; expected about ${fmtDuration(Math.abs(off))} ${off > 0 ? 'later' : 'earlier'}` : `On target for ${fmtClock(i.desired)}`;
-        return `<li><div class="row"><span class="dot bed"></span><span class="grow"><span class="title">Bedtime</span><br><span class="meta">${note}</span></span><span class="end">${fmtClock(i.at)}</span></div></li>`;
+        const routine = i.routineAt != null ? `Routine ${fmtClock(i.routineAt)} · ` : '';
+        return `<li><div class="row"><span class="dot bed"></span><span class="grow"><span class="title">Bedtime</span><br><span class="meta">${routine}${note}</span></span><span class="end">${fmtClock(i.at)}</span></div></li>`;
       }
-      const note = i.bridge ? `Short bridge nap, about ${fmtDuration(i.len)}, so bedtime isn't far off` : `about ${fmtDuration(i.len)}`;
+      const routine = i.routineAt != null ? `Routine ${fmtClock(i.routineAt)} · ` : '';
+      const note = routine + (i.bridge ? `Short bridge nap, about ${fmtDuration(i.len)}, so bedtime isn't far off` : `about ${fmtDuration(i.len)}`);
       return `<li><div class="row"><span class="dot"></span><span class="grow"><span class="title">Nap ${i.number}${i.bridge ? ' · bridge' : ''}</span><br><span class="meta">${note}</span></span><span class="end">${fmtClock(i.at)}</span></div></li>`;
     })
     .join('');
 }
 
 function timing(item, now) {
+  if (item.routineAt != null) {
+    // On the family's own wake-window plan the cue is the routine, a little before the predicted sleep.
+    if (now < item.routineAt) return { text: `Start the routine ${fmtRelative(item.routineAt, now)}`, late: false };
+    if (now <= item.latest) return { text: 'Start the routine now', late: false };
+    return { text: `${fmtDuration((now - item.latest) / MIN)} past the planned ${item.kind === 'bedtime' ? 'bedtime' : 'sleep time'}`, late: true };
+  }
   const word = item.kind === 'bedtime' ? 'ideal bedtime' : 'sweet spot';
   if (now < item.earliest) return { text: fmtRelative(item.at, now), late: false };
   if (now <= item.latest) return { text: item.kind === 'bedtime' ? 'Bedtime is now' : 'Sweet spot is now', late: false };
@@ -209,6 +220,38 @@ function viewRecoveryCard(p) {
     </section>`;
 }
 
+const lastDone = () => store.state.sleeps.filter((s) => s.end != null).sort((a, b) => b.start - a.start)[0] ?? null;
+
+/** The trial of the family's own wake windows: which day it is, and (after it) what the numbers suggest. */
+function viewExperimentCard(now) {
+  const plan = store.state.settings.windowPlan;
+  if (!plan) return '';
+  const r = evaluateWindowPlan({ sleeps: store.state.sleeps, plan, now });
+  const st = r.stats;
+  const line = st.naps
+    ? `${st.naps} ${st.naps === 1 ? 'nap' : 'naps'} so far, about ${fmtDuration(st.avgLen)} on average. Settling: ${st.settle.easy} easy, ${st.settle.slow} took a while, ${st.settle.failed} failed transfers. Woke: ${st.mood.happy} happy, ${st.mood.fussy} fussy${st.mood.unrecorded ? `, ${st.mood.unrecorded} not noted` : ''}.`
+    : 'No naps logged in the experiment yet.';
+  if (!r.finished) {
+    return `
+    <section class="card" id="experiment">
+      <h2>Wake window experiment<span class="aside">day ${r.day} of ${r.days}</span></h2>
+      <p class="small">${esc(line)}</p>
+      <p class="muted small">Keep using these windows. After each nap tap <b>How did it go?</b> to note how she settled and woke. Napberry reviews it after day ${r.days} and changes nothing before then.</p>
+    </section>`;
+  }
+  return `
+    <section class="card" id="experiment">
+      <h2>Wake window experiment<span class="aside">${r.days} days done</span></h2>
+      <p class="small">${esc(line)}</p>
+      ${r.advice.map((a) => `<p class="small" style="margin-top:8px">${esc(a)}</p>`).join('')}
+      <p class="muted small" style="margin-top:8px">This is general guidance, not medical advice, and nothing changes unless you change it.</p>
+      <div class="dialog-actions">
+        <button type="button" class="btn secondary" data-action="plan-restart">Run 3 more days</button>
+        <button type="button" class="btn secondary" data-action="tab" data-tab="settings">Edit the windows</button>
+      </div>
+    </section>`;
+}
+
 function viewToday() {
   const now = Date.now();
   const p = prediction(now);
@@ -232,7 +275,7 @@ function viewToday() {
         <div class="cta"><button type="button" class="btn on-hero" data-action="wake">Wake up</button></div>
         <div class="links">
           <button type="button" class="link" data-action="wake-at">Woke up earlier…</button>
-          ${night || !store.ongoing ? '' : `<button type="button" class="link" data-action="settle" data-id="${esc(store.ongoing.id)}">How did she settle?</button>`}
+          ${night || !store.ongoing ? '' : `<button type="button" class="link" data-action="settle" data-id="${esc(store.ongoing.id)}">How did it go?</button>`}
         </div>
       </section>`);
     out.push(viewRecoveryCard(p));
@@ -249,11 +292,16 @@ function viewToday() {
         <div class="label">${isNap ? (next.bridge ? 'Next nap · short bridge nap' : 'Next nap') : 'Bedtime'}</div>
         <div class="big">${fmtClock(next.at)}</div>
         <p class="status ${t.late ? 'late' : ''}">${t.text}</p>
-        <p class="sub">Sweet spot ${fmtClock(next.earliest)} – ${fmtClock(next.latest)}</p>
-        ${isNap && next.watchFrom && now < next.watchFrom ? `<p class="sub">Watch for sleepy cues from ${fmtClock(next.watchFrom)}</p>` : ''}
+        ${
+          next.routineAt != null
+            ? `<p class="sub">Start the ${isNap ? 'nap' : 'bedtime'} routine at ${fmtClock(next.routineAt)}</p><p class="sub">Sooner if she shows clear sleepy cues</p>`
+            : `<p class="sub">Sweet spot ${fmtClock(next.earliest)} – ${fmtClock(next.latest)}</p>
+        ${isNap && next.watchFrom && now < next.watchFrom ? `<p class="sub">Watch for sleepy cues from ${fmtClock(next.watchFrom)}</p>` : ''}`
+        }
         <div class="cta"><button type="button" class="btn on-hero" data-action="start" data-kind="${isNap ? 'nap' : 'night'}">${isNap ? 'Start nap' : 'Start bedtime'}</button></div>
         <div class="links">
           <button type="button" class="link" data-action="start-at" data-kind="${isNap ? 'nap' : 'night'}">Started earlier…</button>
+          ${p.prevKind === 'nap' && lastDone() ? `<button type="button" class="link" data-action="settle" data-id="${esc(lastDone().id)}">How did the last nap go?</button>` : ''}
           ${isNap && now < next.earliest - 5 * MIN ? '<button type="button" class="link" data-action="start-early">Fell asleep early</button>' : ''}
           <button type="button" class="link" data-action="start" data-kind="${isNap ? 'night' : 'nap'}">${isNap ? 'Log night sleep instead' : 'Log a nap instead'}</button>
         </div>
@@ -290,6 +338,7 @@ function viewToday() {
       </section>`);
   }
 
+  out.push(viewExperimentCard(now));
   out.push(`
     <section class="card">
       <h2>Today so far<span class="aside">${log.length ? '' : 'nothing logged'}</span></h2>
@@ -455,6 +504,69 @@ function viewScheduleCard() {
 }
 
 /** Shown (and the Settings tab gets a dot) until the Supabase script has been re-run. */
+// What starting the experiment also sets: the bedtime and morning wake the plan was made for.
+const PLAN_BEDTIME = '20:00';
+const PLAN_WAKE = { time: '07:30', range: 30 };
+
+/** The family's own wake windows: a description and one tap to start, or the numbers to edit. */
+function viewWindowPlanCard() {
+  const plan = store.state.settings.windowPlan;
+  const name = esc(store.state.baby?.name || 'baby');
+  const d = DEFAULT_WINDOW_PLAN;
+  if (!plan) {
+    return `
+    <section class="card" id="windowplan">
+      <h2>Wake window plan</h2>
+      <p class="muted small">Set your own wake windows instead of having Napberry learn them. It plans the day from them, recalculates after every actual nap, and after 3 days reviews how settling, nap length and mood went before suggesting any change.</p>
+      <ul class="small steps">
+        <li>Wake windows of ${d.windows.join(', ')} minutes, then a final window of ${d.final.min}–${d.final.max}.</li>
+        <li>Aim for 4 naps, 5 when naps run short, and a sixth only if it is really needed.</li>
+        <li>An earlier bedtime rather than a late bridge nap (a bridge nap is 15–25 minutes).</li>
+        <li>Start the routine ${d.lead} minutes before the predicted sleep.</li>
+        <li>Bedtime ${fmtMinutesAsClock(parseHHMM(PLAN_BEDTIME))} and morning wake ${fmtMinutesAsClock(parseHHMM(PLAN_WAKE.time))} (±${PLAN_WAKE.range} minutes). Starting sets these too.</li>
+      </ul>
+      <button type="button" class="btn" data-action="plan-start">Start the ${d.trialDays}-day experiment</button>
+    </section>`;
+  }
+  const w = (i) => plan.windows[Math.min(i, plan.windows.length - 1)];
+  const field = (key, label, value, max = 240) =>
+    `<label class="field"><span>${label}</span><input type="number" inputmode="numeric" min="0" max="${max}" step="5" data-p="${key}" value="${value}"></label>`;
+  return `
+    <section class="card" id="windowplan">
+      <h2>Wake window plan</h2>
+      <p class="muted small">Planning ${name}'s day from these windows, in minutes awake. After every actual nap the next window starts from when she really woke. Bedtime and morning wake are in Schedule above.</p>
+      <div class="grid2">${field('w0', 'Wake window 1', w(0))}${field('w1', 'Wake window 2', w(1))}</div>
+      <div class="grid2">${field('w2', 'Wake window 3', w(2))}${field('w3', 'Wake window 4', w(3))}</div>
+      <div class="grid2">${field('w4', 'Window 5 and after', w(4))}${field('lead', 'Routine starts (min before)', plan.lead, 30)}</div>
+      <div class="grid2">${field('fmin', 'Final window from', plan.final.min)}${field('fmax', 'to', plan.final.max)}</div>
+      <div class="grid2">${field('earlier', 'Bedtime may be earlier by up to', plan.earlier, 180)}<div></div></div>
+      <div class="dialog-actions">
+        <button type="button" class="btn secondary" data-action="plan-restart">Restart the ${plan.trialDays}-day experiment</button>
+        <button type="button" class="btn danger" data-action="plan-off">Turn off</button>
+      </div>
+    </section>`;
+}
+
+/** Read the plan's fields and save them, unless the numbers don't make sense. */
+function savePlan() {
+  const cur = store.state.settings.windowPlan;
+  if (!cur) return;
+  const val = (key) => Number(document.querySelector(`#windowplan [data-p="${key}"]`)?.value);
+  const candidate = {
+    ...cur,
+    windows: [val('w0'), val('w1'), val('w2'), val('w3'), val('w4')],
+    final: { min: val('fmin'), max: val('fmax') },
+    lead: val('lead'),
+    earlier: val('earlier'),
+  };
+  const clean = cleanSettingsPatch({ windowPlan: candidate }).windowPlan;
+  if (!clean) {
+    toast('Check the numbers: windows are 30 to 240 minutes, and the final window needs a "from" no bigger than its "to".');
+    return;
+  }
+  store.setSettings({ windowPlan: clean });
+}
+
 /** Nap alerts: setup steps until the family's Supabase project is ready, then a switch for this phone. */
 function viewAlertsCard() {
   const intro = 'Get a notification on this phone when a nap sweet spot starts, even with Napberry closed.';
@@ -576,6 +688,8 @@ function viewSettings() {
 
     ${viewScheduleCard()}
 
+    ${viewWindowPlanCard()}
+
     ${viewSyncCard()}
 
     ${viewAlertsCard()}
@@ -648,6 +762,13 @@ const settleSeg = (value) => `
     <label><input type="radio" name="settle" value="2" ${value === 2 ? 'checked' : ''}><span>Failed transfers</span></label>
   </div>`;
 
+const moodSeg = (value) => `
+  <div class="seg" role="radiogroup" aria-label="How she woke">
+    <label><input type="radio" name="mood" value="" ${value ? '' : 'checked'}><span>Not noted</span></label>
+    <label><input type="radio" name="mood" value="happy" ${value === 'happy' ? 'checked' : ''}><span>Happy</span></label>
+    <label><input type="radio" name="mood" value="fussy" ${value === 'fussy' ? 'checked' : ''}><span>Fussy</span></label>
+  </div>`;
+
 const cutCheck = (checked) =>
   `<label class="check"><input type="checkbox" name="cut" ${checked ? 'checked' : ''}> <span>Cut short (woken or disturbed)</span></label>`;
 
@@ -656,9 +777,11 @@ function flagsFrom(form, old) {
   const flags = { ...(old ?? {}) };
   delete flags.settle;
   delete flags.cut;
+  delete flags.mood;
   const settle = Number(form.get('settle'));
   if (settle === 1 || settle === 2) flags.settle = settle;
   if (form.get('cut')) flags.cut = true;
+  if (form.get('mood') === 'happy' || form.get('mood') === 'fussy') flags.mood = form.get('mood');
   return Object.keys(flags).length ? flags : null;
 }
 
@@ -668,10 +791,10 @@ function openSettle(id) {
   if (!s) return;
   showDialog(
     `<form>
-      <h2>How did she settle?</h2>
-      <p class="muted small">Several failed transfers or a long settle often mean a harder day. Napberry gets more flexible about naps and bedtime when you say so.</p>
-      <div class="field">${settleSeg(s.flags?.settle)}</div>
-      ${s.end == null ? '' : cutCheck(s.flags?.cut)}
+      <h2>How did it go?</h2>
+      <p class="muted small">Several failed transfers or a long settle often mean a harder day, and Napberry gets more flexible when you say so. How she wakes also matters when you are testing wake windows.</p>
+      <div class="field"><span>How did she settle?</span>${settleSeg(s.flags?.settle)}</div>
+      ${s.end == null ? '' : `<div class="field"><span>How did she wake?</span>${moodSeg(s.flags?.mood)}</div>${cutCheck(s.flags?.cut)}`}
       <div class="dialog-actions">
         <button type="button" class="btn secondary" data-action="close">Cancel</button>
         <button class="btn">Save</button>
@@ -728,6 +851,7 @@ function openSleepEditor(id) {
       <label class="field"><span>Woke up${ongoing ? ' (leave empty while still asleep)' : ''}</span><input type="datetime-local" name="end" value="${s.end ? toInputValue(s.end) : ''}" ${ongoing ? '' : 'required'}></label>
       <label class="field"><span>Notes</span><input type="text" name="notes" value="${esc(s.notes)}" autocomplete="off"></label>
       <div class="field"><span>How did she settle?</span>${settleSeg(s.flags?.settle)}</div>
+      <div class="field"><span>How did she wake?</span>${moodSeg(s.flags?.mood)}</div>
       ${cutCheck(s.flags?.cut)}
       <p class="error" hidden></p>
       <div class="dialog-actions">
@@ -1009,6 +1133,29 @@ const actions = {
   settle: (el) => openSettle(el.dataset.id),
   'rough-day': openRoughDay,
   'rough-day-off': () => rough(null, 'Back to the usual plan'),
+  'plan-start': () => {
+    const d = DEFAULT_WINDOW_PLAN;
+    if (!confirm(`Start the ${d.trialDays}-day wake window experiment? This also sets bedtime to ${fmtMinutesAsClock(parseHHMM(PLAN_BEDTIME))} and the morning wake to ${fmtMinutesAsClock(parseHHMM(PLAN_WAKE.time))}, and turns off any gradual shifting.`)) return;
+    store.setSettings({
+      windowPlan: { ...d, windows: [...d.windows], final: { ...d.final }, startedAt: Date.now() },
+      bedtime: PLAN_BEDTIME,
+      bedShift: null,
+      wake: { ...PLAN_WAKE },
+      wakeShift: null,
+    });
+    toast('The experiment has started. Napberry will review it after 3 days.');
+  },
+  'plan-restart': () => {
+    const cur = store.state.settings.windowPlan;
+    if (!cur) return;
+    store.setSettings({ windowPlan: { ...cur, startedAt: Date.now() } });
+    toast(`Another ${cur.trialDays} days, starting now.`);
+  },
+  'plan-off': () => {
+    if (!confirm('Turn off your wake window plan? Napberry goes back to learning her windows.')) return;
+    store.setSettings({ windowPlan: null });
+    toast('Back to learned wake windows');
+  },
   'alerts-on': () => alerts.enable(),
   'alerts-off': () => alerts.disable(),
   'alerts-test': () => alerts.test(),
@@ -1190,6 +1337,9 @@ document.addEventListener('change', (e) => {
     if (birth != null) quiet(() => store.setBaby({ ...store.state.baby, birth }));
   } else if (t.closest('#schedule')) {
     quiet(saveSchedule);
+    renderMain();
+  } else if (t.closest('#windowplan')) {
+    quiet(savePlan);
     renderMain();
   } else if (t.id === 'csv-input' && t.files[0]) {
     onCsvChosen(t.files[0]);

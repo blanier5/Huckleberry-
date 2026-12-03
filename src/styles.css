@@ -453,6 +453,7 @@ details li + li {
    date, time and select controls with their own intrinsic size, which is what
    made them overflow their card and sit at different heights. */
 input[type='text'],
+input[type='number'],
 input[type='date'],
 input[type='time'],
 input[type='url'],

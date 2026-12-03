@@ -38,6 +38,15 @@ export function planAlert({ prediction: p, baby, now }) {
   if (fireAt <= now + 30_000 || fireAt - now > HORIZON) return { action: 'clear' };
   const name = String(baby?.name ?? '').trim() || 'Baby';
   const which = next.bridge ? 'Short bridge nap' : `Nap ${next.number}`;
+  if (next.routineAt != null) {
+    // The family's own wake-window plan: the alert is for starting the sleep routine, a little before sleep.
+    return {
+      action: 'set',
+      fireAt,
+      title: `Time to start ${name}'s nap routine`,
+      body: `${which}: start the routine now, and expect sleep around ${fmtClock(next.at)}. ${name} woke at ${fmtClock(p.awakeSince)}.`,
+    };
+  }
   return {
     action: 'set',
     fireAt,
