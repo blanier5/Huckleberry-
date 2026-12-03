@@ -55,6 +55,17 @@ Every suggestion has a "Why this time?" panel listing exactly what it used.
 - **Morning wake target with a range.** For example 8:00 AM &plusmn; 30 minutes, meaning 7:30 to 8:30 is fine. While she is asleep past the range, Napberry says *"Wake by 8:30 AM to protect tonight's bedtime"* instead of pushing the whole day later (unless it's a [rough day](#rough-days), when she can sleep on). If she wakes late, the day is compressed and bedtime stays put. You can also work toward the wake time gradually.
 - **Fell asleep early.** If she drops off before the suggested time, tap **Fell asleep early** instead of just *Start nap*. Napberry records when it had suggested, and learns that her windows around that time of day run shorter, instead of treating it as a one-off.
 
+### Your own wake windows (Settings → Wake window plan)
+
+By default Napberry learns her windows. If you would rather set them yourself, **Wake window plan** plans the day from your numbers and treats them as a short experiment. *Start the 3-day experiment* turns it on with these values (all editable afterwards) and also sets bedtime 8:00 PM and morning wake 7:30 AM ± 30 minutes:
+
+- **Windows.** Wake window 1 is 90 minutes after the morning wake-up, then 95, 100, 105 and 105 (and 105 after that), with a final window of 105–120 minutes before bedtime. Each window starts from when she *actually* woke, so the plan is recalculated after every nap.
+- **Nap count.** It aims for 4 naps. A fifth is added when naps run short and the day would otherwise end well before bedtime. A sixth only when five are done and the day is still young, never by default. Nothing cuts a nap short or limits daytime sleep to reach a nap count, and there are no "wake her by" prompts on this plan.
+- **Bedtime.** An earlier bedtime is preferred to a late bridge nap, and may land up to 60 minutes (editable) before the target. If a bridge nap is the better fit, it is planned at 20 minutes (15–25). A longer one is fine if she takes it; the plan recalculates.
+- **The routine.** Each nap and bedtime shows when to start the routine, 10 minutes before the predicted sleep (editable). Today says *Start the routine in 35 min*, and nap alerts (if you use them) go off at the routine time.
+- **Short naps.** A short nap does not shorten the next window by itself, since the plan assumes she woke happy and alert. If you note that she woke *fussy* after a nap under 30 minutes, the next window is 10 minutes shorter. Clear sleepy cues are acted on by starting the routine sooner; the plan then restarts from the real nap.
+- **The 3-day experiment.** Today shows *Wake window experiment, day 1 of 3* with how many naps, their average length, how she settled and how she woke. After each nap tap **How did it go?** to note both (and any trouble settling). Nothing is recommended until the 3 days are over. Then Napberry reviews the numbers and suggests staying put, or trying every window about 5 minutes shorter or longer, depending on whether settling was hard and what naps and moods looked like. It never changes the windows itself, and if too few naps or mood notes were logged it says so rather than guess.
+
 ### Rough days
 
 A day with short or interrupted naps, trouble settling, shots, an appointment or an illness leaves a baby needing more sleep, not an exact bedtime. When a day counts as rough, Napberry:
@@ -130,6 +141,7 @@ src/app.js         UI: views, dialogs, events
 src/predict.js     builds a prediction from the log and settings (pure function)
 src/alerts.js      nap alerts: what to tell the phones, and turning alerts on or off for this phone
 src/recovery.js    rough days: how strained today has been, rough-day mode, relaxed planning
+src/windowplan.js  your own wake windows: the plan, the nap count, bedtime, and the 3-day review
 src/planner.js     fits naps and a bridge nap between her last wake and bedtime
 src/learn.js       her rhythm by time of day, nap quality, rough nights, early notes
 src/shift.js       gradual bedtime / wake-time shifting and the wake range

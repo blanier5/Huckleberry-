@@ -4,6 +4,7 @@ import { learnRhythm, napQuality, windowPrior, napLenPrior } from './learn.js';
 import { planDay, latestWake, sweetSpotHalf, PRIORITIES, DEFAULT_PRIORITY } from './planner.js';
 import { bedtimeTarget, wakeTarget } from './shift.js';
 import { assessDay, relaxPolicy, reasonLabels } from './recovery.js';
+import { planByWindows, windowAfter } from './windowplan.js';
 
 const hourOf = (ms) => {
   const d = new Date(ms);
@@ -96,6 +97,7 @@ export function predict({ sleeps, baby, settings = {}, now = Date.now() }) {
   const policy = relaxPolicy(PRIORITIES[settings.priority] ?? PRIORITIES[DEFAULT_PRIORITY], strain);
   const bed = resolveBedtime({ settings, rhythm, norms, sleeps, now });
   const wake = wakeTarget({ settings, sleeps, now });
+  const windowPlan = settings.windowPlan ?? null;
 
   const base = {
     ageMonths,
@@ -107,11 +109,12 @@ export function predict({ sleeps, baby, settings = {}, now = Date.now() }) {
     night: rhythm.night,
     cues: rhythm.cueCount,
     strain,
+    windowPlan: windowPlan ? { lead: windowPlan.lead, startedAt: windowPlan.startedAt ?? null } : null,
   };
 
   const done = sleeps.filter((s) => s.end != null && s.end > s.start).sort((a, b) => a.start - b.start);
   const ongoing = sleeps.filter((s) => s.end == null).sort((a, b) => a.start - b.start)[0];
-  const env = { now, norms, rhythm, policy, ctx, bed, wake, done, strain };
+  const env = { now, norms, rhythm, policy, ctx, bed, wake, done, strain, windowPlan };
 
   if (ongoing) return { ...base, ...predictAsleep(ongoing, env) };
   if (!done.length) return { ...base, mode: 'empty', napsSoFar: 0 };
@@ -124,7 +127,85 @@ export function predict({ sleeps, baby, settings = {}, now = Date.now() }) {
   return { ...base, ...predictAwake(last, env) };
 }
 
-function predictAwake(last, { now, norms, rhythm, policy, ctx, bed, wake, done, strain }) {
+/**
+ * Plan items from the family's own wake windows (see windowplan.js): the routine starts `lead` minutes
+ * before the predicted sleep, and the "sweet spot" is that routine start to a few minutes after.
+ */
+function decoratePlan(items) {
+  return items.map((i) => ({
+    ...i,
+    earliest: i.routineAt,
+    latest: i.at + 10 * MIN,
+    ...(i.kind === 'nap' ? { watchFrom: i.routineAt - 15 * MIN } : {}),
+  }));
+}
+
+function predictAwakeByWindows(last, { now, ctx, bed, wake, done, windowPlan }) {
+  const t0 = last.end;
+  const prevKind = last.kind === 'night' ? 'night' : 'nap';
+  const prevLen = prevKind === 'nap' ? (last.end - last.start) / MIN : null;
+  const prevMood = last.flags?.mood ?? null;
+  const k = napsSoFar(done, now);
+  const bedMs = atTime(t0, bed.bedMin);
+
+  const plan = planByWindows({ t0, napsDone: k, bed: bedMs, plan: windowPlan, napLength: ctx.napLength, prevLen, prevKind, prevMood });
+  const items = decoratePlan(plan.items);
+  const next = items[0];
+  const bedItem = items[items.length - 1];
+  const reasons = [];
+
+  if (next.kind === 'nap') {
+    const shortened = next.natural - next.window;
+    reasons.push(
+      `Your plan's wake window ${k + 1} is ${fmtDuration(next.natural)}${shortened > 0 ? `, shortened by ${fmtDuration(shortened)} because the last nap was short and she woke fussy` : ''}. After waking at ${fmtClock(t0)}, that puts sleep at about ${fmtClock(next.at)}, so start the routine at ${fmtClock(next.routineAt)}.`,
+    );
+    if (prevKind === 'nap' && prevLen < 30 && prevMood !== 'fussy') {
+      reasons.push(`The last nap was short (${fmtDuration(prevLen)}), but ${prevMood === 'happy' ? 'she woke happy' : 'nothing says she woke upset'}, so the next window isn't shortened. If she shows clear sleepy cues sooner, start the routine sooner.`);
+    }
+  } else {
+    reasons.push(`Bedtime is next: after waking at ${fmtClock(t0)}, your final window of ${fmtDuration(windowPlan.final.min)}–${fmtDuration(windowPlan.final.max)} puts bedtime at about ${fmtClock(next.at)}. Start the routine at ${fmtClock(next.routineAt)}.`);
+  }
+
+  const total = plan.why.totalNaps;
+  if (total > 4) {
+    reasons.push(`The plan has ${total} naps today. The aim is 4, and a ${total === 5 ? 'fifth' : total === 6 ? 'sixth' : `${total}th`} nap is added only when naps are running short and the day would otherwise end well before ${fmtClock(bedMs)}.`);
+  }
+  const bridge = items.find((i) => i.bridge);
+  if (bridge) reasons.push(`The last nap is planned as a short bridge nap (about ${fmtDuration(bridge.len)}) so bedtime doesn't slip late. A longer one is fine if she takes it; the plan just recalculates.`);
+  if (Math.abs(bedItem.offset) >= 10) {
+    reasons.push(
+      bedItem.offset < 0
+        ? `Bedtime lands about ${fmtDuration(-bedItem.offset)} before the ${fmtClock(bedMs)} target: an earlier bedtime is preferred over adding a late nap just to push it later.`
+        : `Bedtime lands about ${fmtDuration(bedItem.offset)} after the ${fmtClock(bedMs)} target, because the naps ran long. Nothing is cut short to fix that.`,
+    );
+  } else {
+    reasons.push(`Bedtime lands close to the ${fmtClock(bedMs)} target.`);
+  }
+  if (wake && prevKind === 'night') {
+    const morning = startOfDay(t0);
+    const high = morning + wake.highMin * MIN;
+    if (t0 > high) {
+      reasons.push(`She woke ${fmtDuration((t0 - high) / MIN)} after the end of the ${fmtClock(morning + wake.lowMin * MIN)}–${fmtClock(high)} wake range, so the plan starts from when she actually woke.`);
+    }
+  }
+  reasons.push('These wake windows are an experiment. The schedule is recalculated from each actual nap, and nothing is changed automatically.');
+
+  return {
+    mode: 'awake',
+    awakeSince: t0,
+    prevLen,
+    prevKind,
+    napsSoFar: k,
+    next,
+    later: items.slice(1),
+    reasons,
+    plan: { ok: true, windowPct: 0, landing: plan.landing, windows: true },
+  };
+}
+
+function predictAwake(last, env) {
+  if (env.windowPlan) return predictAwakeByWindows(last, env);
+  const { now, norms, rhythm, policy, ctx, bed, wake, done, strain } = env;
   const t0 = last.end;
   const prevKind = last.kind === 'night' ? 'night' : 'nap';
   const prevLen = prevKind === 'nap' ? (last.end - last.start) / MIN : null;
@@ -215,7 +296,7 @@ const LATE_BEDTIME = 20; // minutes past the target before waking her is even me
 const HOLDS = 15; // "holds bedtime" means landing within this many minutes of the target
 const napCount = (items) => items.filter((i) => i.kind === 'nap').length;
 
-function predictAsleep(ongoing, { now, norms, rhythm, policy, ctx, bed, wake, done, strain }) {
+function predictAsleep(ongoing, { now, norms, rhythm, policy, ctx, bed, wake, done, strain, windowPlan }) {
   const elapsed = (now - ongoing.start) / MIN;
   const out = { mode: 'asleep', kind: ongoing.kind, since: ongoing.start, elapsed };
   const before = done.filter((s) => s.end <= ongoing.start);
@@ -233,11 +314,13 @@ function predictAsleep(ongoing, { now, norms, rhythm, policy, ctx, bed, wake, do
       range = { targetMs: day + wake.targetMin * MIN, lowMs: day + wake.lowMin * MIN, highMs: day + wake.highMin * MIN };
       // After a rough day she can sleep on; nobody is asked to wake her to protect bedtime.
       wakeBy = strain.relaxed ? null : range.highMs;
-    } else if (policy.wakeBy) {
+    } else if (policy.wakeBy && !windowPlan) {
       wakeBy = latestWake({ kind: 'night', from: Math.max(now, expectedWake - 90 * MIN), around: expectedWake, bed: bedMs, ctx, policy });
     }
     const resume = Math.max(expectedWake, now);
-    const after = decorate(planDay({ t0: resume, bed: bedMs, prevKind: 'night', napsDone: 0, ctx, policy }).items, ctx);
+    const after = windowPlan
+      ? decoratePlan(planByWindows({ t0: resume, napsDone: 0, bed: bedMs, plan: windowPlan, napLength: ctx.napLength, prevKind: 'night' }).items)
+      : decorate(planDay({ t0: resume, bed: bedMs, prevKind: 'night', napsDone: 0, ctx, policy }).items, ctx);
     const notes = [];
     if (strain.relaxed && now >= (range ? range.lowMs : expectedWake) - 30 * MIN) {
       notes.push("Let her sleep in if she needs it. After a rough day Napberry won't ask you to wake her; it plans the day from whenever she wakes.");
@@ -261,6 +344,27 @@ function predictAsleep(ongoing, { now, norms, rhythm, policy, ctx, bed, wake, do
   }
 
   const k = napsSoFar(before, ongoing.start);
+  if (windowPlan) {
+    // Her plan decides the next window. The nap is never cut short in it: it starts from when she wakes.
+    const typicalLen = ctx.napLength(hourOf(ongoing.start));
+    const typicalEnd = ongoing.start + typicalLen * MIN;
+    const naturalWake = Math.max(typicalEnd, now);
+    const bedMs = atTime(ongoing.start, bed.bedMin);
+    const wp = planByWindows({
+      t0: naturalWake,
+      napsDone: k + 1,
+      bed: bedMs,
+      plan: windowPlan,
+      napLength: ctx.napLength,
+      prevLen: (naturalWake - ongoing.start) / MIN,
+      prevKind: 'nap',
+      prevMood: ongoing.flags?.mood ?? null,
+    });
+    const after = decoratePlan(wp.items);
+    const notes = [];
+    if (now > typicalEnd + 10 * MIN) notes.push(`She's sleeping past the usual ${fmtDuration(typicalLen)}. The plan starts again from when she wakes, so nothing is cut short.`);
+    return { ...out, napsSoFar: k, napNumber: k + 1, typicalLen, expectedWake: naturalWake, wakeBy: null, after, notes };
+  }
   const typicalLen = ctx.napLength(hourOf(ongoing.start)) * policy.napBias;
   const typicalEnd = ongoing.start + typicalLen * MIN;
   // The nap is never cut short in the plan. If she sleeps past the usual length, the rest of the day

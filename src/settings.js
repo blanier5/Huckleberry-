@@ -13,6 +13,7 @@ export const defaultSettings = () => ({
   wakeShift: null, // same shape as bedShift, for the wake time
   priority: null, // 'protect' | 'sleep' | 'wake' | 'cues' (null = protect bedtime)
   recovery: null, // { since: ms, reasons: [keys] }: rough-day mode, switched on by hand (null = off)
+  windowPlan: null, // { windows, final: {min, max}, lead, earlier, trialDays, startedAt }: the family's own wake windows (null = learn them)
 });
 
 const HHMM = /^\d{2}:\d{2}$/;
@@ -29,6 +30,7 @@ export function cleanSettingsPatch(raw) {
   }
   if ('wakeShift' in raw) out.wakeShift = validShift(raw.wakeShift) ? { pace: raw.wakeShift.pace, startedAt: raw.wakeShift.startedAt, fromMin: raw.wakeShift.fromMin } : null;
   if ('priority' in raw) out.priority = typeof raw.priority === 'string' && PRIORITIES[raw.priority] ? raw.priority : null;
+  if ('windowPlan' in raw) out.windowPlan = cleanWindowPlan(raw.windowPlan);
   if ('recovery' in raw) {
     const r = raw.recovery;
     out.recovery =
@@ -39,6 +41,25 @@ export function cleanSettingsPatch(raw) {
   return out;
 }
 
+const minutes = (v, lo, hi) => (Number.isFinite(v) && v >= lo && v <= hi ? Math.round(v) : null);
+
+/** The family's own wake windows. Anything that doesn't make sense turns the plan off rather than guessing. */
+function cleanWindowPlan(raw) {
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.windows)) return null;
+  const windows = raw.windows.map((w) => minutes(w, 30, 240));
+  if (windows.length < 3 || windows.length > 6 || windows.some((w) => w == null)) return null;
+  const min = minutes(raw.final?.min, 30, 240);
+  const max = minutes(raw.final?.max, 30, 240);
+  if (min == null || max == null || min > max) return null;
+  const lead = minutes(raw.lead ?? 10, 0, 30);
+  const earlier = minutes(raw.earlier ?? 60, 0, 180);
+  const trialDays = minutes(raw.trialDays ?? 3, 1, 14);
+  if (lead == null || earlier == null || trialDays == null) return null;
+  const out = { windows, final: { min, max }, lead, earlier, trialDays };
+  if (Number.isFinite(raw.startedAt) && raw.startedAt > 0) out.startedAt = Math.round(raw.startedAt);
+  return out;
+}
+
 export const cleanSettings = (raw) => ({ ...defaultSettings(), ...cleanSettingsPatch(raw) });
 
 /**
@@ -46,6 +67,7 @@ export const cleanSettings = (raw) => ({ ...defaultSettings(), ...cleanSettingsP
  *   early    she fell asleep earlier than suggested; `planned` is when the app had suggested
  *   settle   how she went down: 1 it took a while, 2 several failed transfers (absent = easily)
  *   cut      the nap was cut short (woken or disturbed), so its length isn't her natural nap
+ *   mood     how she woke: 'happy' or 'fussy' (absent = not noted)
  */
 export function cleanFlags(raw) {
   if (!raw || typeof raw !== 'object') return undefined;
@@ -54,5 +76,6 @@ export function cleanFlags(raw) {
   if (Number.isFinite(raw.planned) && raw.planned > 0) flags.planned = Math.round(raw.planned);
   if (raw.settle === 1 || raw.settle === 2) flags.settle = raw.settle;
   if (raw.cut === true) flags.cut = true;
+  if (raw.mood === 'happy' || raw.mood === 'fussy') flags.mood = raw.mood;
   return Object.keys(flags).length ? flags : undefined;
 }
