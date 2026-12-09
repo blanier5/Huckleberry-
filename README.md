@@ -2,7 +2,7 @@
 
 A small, offline-capable nap tracker with Huckleberry-style **nap and bedtime recommendations**, and an importer for your **Huckleberry history**.
 
-- **One-tap recording.** Start nap / Wake up. Forgot to tap? "Started earlier…" and "Woke up earlier…" take a time. Past sleeps can be added, edited and deleted.
+- **One-tap recording.** Start nap / Wake up. Forgot to tap? "Started earlier…" and "Woke up earlier…" take a time (they start at 10 minutes ago, say so, and have quick choices from Now to 30 minutes ago). Past sleeps can be added, edited and deleted.
 - **Recommendations that learn.** The next nap or bedtime comes with a *sweet spot* window, a countdown, a plan for the rest of the day, and a "Why this time?" explanation.
 - **Huckleberry import.** Load a Huckleberry CSV export, see a summary first, and re-importing never creates duplicates.
 - **Private and installable.** Plain HTML/JS. Data stays in the browser on your device. Add it to your home screen and it works offline.

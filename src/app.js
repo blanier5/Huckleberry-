@@ -894,15 +894,35 @@ const OFFSETS = [
   ['30 min ago', 30],
 ];
 
+const DEFAULT_AGO = 10; // "earlier" usually means a few minutes ago, so the time starts there and says so
+
+/** Say how long ago the time in the dialog is, and mark the matching quick choice. */
+function updateTimeAgo() {
+  const d = $('dialog');
+  const input = d.querySelector('input[name="at"]');
+  const note = d.querySelector('#time-ago');
+  if (!input || !note) return;
+  const ms = fromInputValue(input.value);
+  const now = Date.now();
+  note.textContent = ms == null ? '' : ms > now + MIN ? "That's in the future." : `That's ${fmtRelative(ms, now)}.`;
+  const ago = ms == null ? null : Math.round((now - ms) / MIN);
+  d.querySelectorAll('.chips button').forEach((b) => {
+    const on = ago != null && Number(b.dataset.minutes) === ago;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', String(on));
+  });
+}
+
 function openTimeDialog({ title, hint, kind, onConfirm, validate }) {
-  const value = toInputValue(Date.now() - 10 * MIN);
+  const value = toInputValue(Date.now() - DEFAULT_AGO * MIN);
   showDialog(
     `<form>
       <h2>${title}</h2>
-      <p class="muted small">${hint}</p>
+      <p class="muted small">${hint} It starts at ${DEFAULT_AGO} minutes ago. Change it if that isn't right.</p>
       ${kind ? `<label class="field"><span>Type</span>${kindSeg(kind)}</label>` : ''}
       <label class="field"><span>Time</span><input type="datetime-local" name="at" value="${value}" required></label>
-      <div class="chips">${OFFSETS.map(([label, m]) => `<button type="button" data-action="offset" data-minutes="${m}">${label}</button>`).join('')}</div>
+      <div class="chips">${OFFSETS.map(([label, m]) => `<button type="button" data-action="offset" data-minutes="${m}" class="${m === DEFAULT_AGO ? 'on' : ''}" aria-pressed="${m === DEFAULT_AGO}">${label}</button>`).join('')}</div>
+      <p class="small" id="time-ago" role="status">That's ${DEFAULT_AGO} min ago.</p>
       <p class="error" hidden></p>
       <div class="dialog-actions">
         <button type="button" class="btn secondary" data-action="close">Cancel</button>
@@ -919,6 +939,7 @@ function openTimeDialog({ title, hint, kind, onConfirm, validate }) {
       onConfirm(at, form.get('kind'));
     },
   );
+  updateTimeAgo();
 }
 
 function startAt(kind) {
@@ -1112,6 +1133,7 @@ const actions = {
   offset: (el) => {
     const input = $('dialog').querySelector('input[name="at"]');
     input.value = toInputValue(Date.now() - Number(el.dataset.minutes) * MIN);
+    updateTimeAgo();
   },
   'more-history': () => {
     ui.historyDays += 14;
@@ -1318,6 +1340,10 @@ document.addEventListener('submit', async (e) => {
       btn.textContent = 'Turn on sync';
     }
   }
+});
+
+document.addEventListener('input', (e) => {
+  if (e.target.matches?.('#dialog input[name="at"]')) updateTimeAgo();
 });
 
 document.addEventListener('change', (e) => {
