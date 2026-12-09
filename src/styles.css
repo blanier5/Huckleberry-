@@ -560,6 +560,11 @@ input:disabled {
   background: none;
   font-weight: 600;
 }
+.chips button.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
 
 dialog {
   width: min(520px, calc(100vw - 24px));
