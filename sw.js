@@ -1,6 +1,6 @@
 // Offline support: network-first so updates show up immediately, with the
 // cache as a fallback when there's no connection (e.g. at 3am in a dark room).
-const CACHE = 'napberry-v7';
+const CACHE = 'napberry-v8';
 const SHELL = [
   './',
   'index.html',
@@ -22,6 +22,7 @@ const SHELL = [
   'src/store.js',
   'src/sync.js',
   'src/time.js',
+  'src/timing.js',
   'src/windowplan.js',
   'supabase/setup.sql',
   'supabase/push.sql',

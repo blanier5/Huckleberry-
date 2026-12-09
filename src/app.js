@@ -9,6 +9,7 @@ import { REASONS, SETTLE_LABELS, activeRecovery, reasonLabels } from './recovery
 import { createAlerts } from './alerts.js';
 import { DEFAULT_WINDOW_PLAN, evaluateWindowPlan } from './windowplan.js';
 import { cleanSettingsPatch } from './settings.js';
+import { describeTiming as timing } from './timing.js';
 import {
   MIN,
   startOfDay,
@@ -171,19 +172,6 @@ function planRows(items) {
       return `<li><div class="row"><span class="dot"></span><span class="grow"><span class="title">Nap ${i.number}${i.bridge ? ' · bridge' : ''}</span><br><span class="meta">${note}</span></span><span class="end">${fmtClock(i.at)}</span></div></li>`;
     })
     .join('');
-}
-
-function timing(item, now) {
-  if (item.routineAt != null) {
-    // On the family's own wake-window plan the cue is the routine, a little before the predicted sleep.
-    if (now < item.routineAt) return { text: `Start the routine ${fmtRelative(item.routineAt, now)}`, late: false };
-    if (now <= item.latest) return { text: 'Start the routine now', late: false };
-    return { text: `${fmtDuration((now - item.latest) / MIN)} past the planned ${item.kind === 'bedtime' ? 'bedtime' : 'sleep time'}`, late: true };
-  }
-  const word = item.kind === 'bedtime' ? 'ideal bedtime' : 'sweet spot';
-  if (now < item.earliest) return { text: fmtRelative(item.at, now), late: false };
-  if (now <= item.latest) return { text: item.kind === 'bedtime' ? 'Bedtime is now' : 'Sweet spot is now', late: false };
-  return { text: `${fmtDuration((now - item.latest) / MIN)} past the ${word}`, late: true };
 }
 
 function basisChip(p) {
