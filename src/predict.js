@@ -109,7 +109,7 @@ export function predict({ sleeps, baby, settings = {}, now = Date.now() }) {
     night: rhythm.night,
     cues: rhythm.cueCount,
     strain,
-    windowPlan: windowPlan ? { lead: windowPlan.lead, startedAt: windowPlan.startedAt ?? null } : null,
+    windowPlan: windowPlan ? { lead: windowPlan.lead, startedAt: windowPlan.startedAt ?? null, permanent: Boolean(windowPlan.permanent) } : null,
   };
 
   const done = sleeps.filter((s) => s.end != null && s.end > s.start).sort((a, b) => a.start - b.start);
@@ -188,7 +188,11 @@ function predictAwakeByWindows(last, { now, ctx, bed, wake, done, windowPlan }) 
       reasons.push(`She woke ${fmtDuration((t0 - high) / MIN)} after the end of the ${fmtClock(morning + wake.lowMin * MIN)}–${fmtClock(high)} wake range, so the plan starts from when she actually woke.`);
     }
   }
-  reasons.push('These wake windows are an experiment. The schedule is recalculated from each actual nap, and nothing is changed automatically.');
+  reasons.push(
+    windowPlan.permanent
+      ? 'These are your wake windows. The schedule is recalculated from each actual nap, and nothing is changed automatically.'
+      : 'These wake windows are an experiment. The schedule is recalculated from each actual nap, and nothing is changed automatically.',
+  );
 
   return {
     mode: 'awake',
