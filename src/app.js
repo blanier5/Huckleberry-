@@ -213,7 +213,7 @@ const lastDone = () => store.state.sleeps.filter((s) => s.end != null).sort((a, 
 /** The trial of the family's own wake windows: which day it is, and (after it) what the numbers suggest. */
 function viewExperimentCard(now) {
   const plan = store.state.settings.windowPlan;
-  if (!plan) return '';
+  if (!plan || plan.permanent) return ''; // once the windows are kept, there is no experiment to show
   const r = evaluateWindowPlan({ sleeps: store.state.sleeps, plan, now });
   const st = r.stats;
   const line = st.naps
@@ -225,6 +225,7 @@ function viewExperimentCard(now) {
       <h2>Wake window experiment<span class="aside">day ${r.day} of ${r.days}</span></h2>
       <p class="small">${esc(line)}</p>
       <p class="muted small">Keep using these windows. After each nap tap <b>How did it go?</b> to note how she settled and woke. Napberry reviews it after day ${r.days} and changes nothing before then.</p>
+      <div class="links"><button type="button" class="link" data-action="plan-keep">Keep these windows for good</button></div>
     </section>`;
   }
   return `
@@ -233,6 +234,7 @@ function viewExperimentCard(now) {
       <p class="small">${esc(line)}</p>
       ${r.advice.map((a) => `<p class="small" style="margin-top:8px">${esc(a)}</p>`).join('')}
       <p class="muted small" style="margin-top:8px">This is general guidance, not medical advice, and nothing changes unless you change it.</p>
+      <div class="dialog-actions"><button type="button" class="btn" data-action="plan-keep">Keep these windows</button></div>
       <div class="dialog-actions">
         <button type="button" class="btn secondary" data-action="plan-restart">Run 3 more days</button>
         <button type="button" class="btn secondary" data-action="tab" data-tab="settings">Edit the windows</button>
@@ -522,14 +524,15 @@ function viewWindowPlanCard() {
   return `
     <section class="card" id="windowplan">
       <h2>Wake window plan</h2>
-      <p class="muted small">Planning ${name}'s day from these windows, in minutes awake. After every actual nap the next window starts from when she really woke. Bedtime and morning wake are in Schedule above.</p>
+      <p class="muted small">Planning ${name}'s day from ${plan.permanent ? 'her wake windows' : 'these windows'}, in minutes awake. After every actual nap the next window starts from when she really woke. Bedtime and morning wake are in Schedule above.</p>
+      ${plan.permanent ? '' : `<div class="dialog-actions" style="margin-top:0"><button type="button" class="btn" data-action="plan-keep">Keep these windows for good</button></div>`}
       <div class="grid2">${field('w0', 'Wake window 1', w(0))}${field('w1', 'Wake window 2', w(1))}</div>
       <div class="grid2">${field('w2', 'Wake window 3', w(2))}${field('w3', 'Wake window 4', w(3))}</div>
       <div class="grid2">${field('w4', 'Window 5 and after', w(4))}${field('lead', 'Routine starts (min before)', plan.lead, 30)}</div>
       <div class="grid2">${field('fmin', 'Final window from', plan.final.min)}${field('fmax', 'to', plan.final.max)}</div>
       <div class="grid2">${field('earlier', 'Bedtime may be earlier by up to', plan.earlier, 180)}<div></div></div>
       <div class="dialog-actions">
-        <button type="button" class="btn secondary" data-action="plan-restart">Restart the ${plan.trialDays}-day experiment</button>
+        <button type="button" class="btn secondary" data-action="plan-restart">${plan.permanent ? `Test new windows for ${plan.trialDays} days` : `Restart the ${plan.trialDays}-day experiment`}</button>
         <button type="button" class="btn danger" data-action="plan-off">Turn off</button>
       </div>
     </section>`;
@@ -1155,11 +1158,18 @@ const actions = {
     });
     toast('The experiment has started. Napberry will review it after 3 days.');
   },
+  'plan-keep': () => {
+    const cur = store.state.settings.windowPlan;
+    if (!cur) return;
+    store.setSettings({ windowPlan: { ...cur, permanent: true } });
+    toast('These are now her wake windows. Change them any time in Settings.');
+  },
   'plan-restart': () => {
     const cur = store.state.settings.windowPlan;
     if (!cur) return;
-    store.setSettings({ windowPlan: { ...cur, startedAt: Date.now() } });
-    toast(`Another ${cur.trialDays} days, starting now.`);
+    const { permanent, ...rest } = cur; // a new trial: the windows are being tested again
+    store.setSettings({ windowPlan: { ...rest, startedAt: Date.now() } });
+    toast(`${permanent ? 'Testing' : 'Another'} ${cur.trialDays} days, starting now.`);
   },
   'plan-off': () => {
     if (!confirm('Turn off your wake window plan? Napberry goes back to learning her windows.')) return;

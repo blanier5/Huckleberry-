@@ -309,3 +309,39 @@ test('only naps inside the trial count, and the actual windows are compared with
   const drifted = evaluateWindowPlan({ sleeps: trialNaps(D(0), [0, 1, 2].flatMap((d) => [[d, 9, 45, { mood: 'happy' }], [d, 13, 45, { mood: 'happy' }], [d, 17, 45, { mood: 'happy' }]])), plan: PLAN, now: D(0) + 3 * DAY + HOUR });
   assert.ok(drifted.advice.some((a) => /not followed closely/.test(a)));
 });
+
+/* ------------------------------------------------------------------ */
+/* Keeping the windows for good                                        */
+/* ------------------------------------------------------------------ */
+
+test('keeping the windows for good is a setting that is validated, saved and synced', () => {
+  const kept = cleanSettingsPatch({ windowPlan: { ...PLAN, permanent: true } }).windowPlan;
+  assert.equal(kept.permanent, true);
+  for (const junk of [false, 'yes', 1, null]) {
+    assert.ok(!('permanent' in cleanSettingsPatch({ windowPlan: { ...PLAN, permanent: junk } }).windowPlan), `${junk} does not count`);
+  }
+  assert.ok(!('permanent' in cleanSettings({ windowPlan: PLAN }).windowPlan), 'plans saved before it existed are still on trial');
+
+  const t = { now: D(8) };
+  const store = createStore(memoryStorage(), { clock: () => t.now });
+  store.setBaby({ name: 'Scottie', birth: BABY.birth });
+  store.setSettings({ windowPlan: PLAN });
+  store.setSettings({ windowPlan: { ...store.state.settings.windowPlan, permanent: true } });
+  assert.equal(store.pendingSnapshot().profile.settings.windowPlan.permanent, true);
+  // Editing a number afterwards keeps it permanent.
+  store.setSettings({ windowPlan: { ...store.state.settings.windowPlan, windows: [95, 100, 105, 110, 110] } });
+  assert.equal(store.state.settings.windowPlan.permanent, true);
+  assert.deepEqual(store.state.settings.windowPlan.windows, [95, 100, 105, 110, 110]);
+});
+
+test('once kept, the explanation stops calling them an experiment; the plan itself is unchanged', () => {
+  const trial = run([nap(D(9), D(9, 40))], D(9, 45));
+  const kept = run([nap(D(9), D(9, 40))], D(9, 45), { ...SETTINGS, windowPlan: { ...PLAN, permanent: true } });
+  assert.ok(trial.reasons.at(-1).includes('an experiment'));
+  assert.ok(kept.reasons.at(-1).startsWith('These are your wake windows.'));
+  assert.ok(!kept.reasons.some((r) => /experiment/.test(r)));
+  assert.equal(kept.windowPlan.permanent, true);
+  assert.equal(trial.windowPlan.permanent, false);
+  assert.deepEqual(kept.next, trial.next, 'same times either way');
+  assert.deepEqual(kept.later, trial.later);
+});

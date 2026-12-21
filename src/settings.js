@@ -13,7 +13,7 @@ export const defaultSettings = () => ({
   wakeShift: null, // same shape as bedShift, for the wake time
   priority: null, // 'protect' | 'sleep' | 'wake' | 'cues' (null = protect bedtime)
   recovery: null, // { since: ms, reasons: [keys] }: rough-day mode, switched on by hand (null = off)
-  windowPlan: null, // { windows, final: {min, max}, lead, earlier, trialDays, startedAt }: the family's own wake windows (null = learn them)
+  windowPlan: null, // { windows, final: {min, max}, lead, earlier, trialDays, startedAt, permanent }: the family's own wake windows (null = learn them)
 });
 
 const HHMM = /^\d{2}:\d{2}$/;
@@ -57,6 +57,7 @@ function cleanWindowPlan(raw) {
   if (lead == null || earlier == null || trialDays == null) return null;
   const out = { windows, final: { min, max }, lead, earlier, trialDays };
   if (Number.isFinite(raw.startedAt) && raw.startedAt > 0) out.startedAt = Math.round(raw.startedAt);
+  if (raw.permanent === true) out.permanent = true; // the trial is over and these are the family's windows
   return out;
 }
 
