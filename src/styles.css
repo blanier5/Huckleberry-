@@ -821,3 +821,24 @@ a.btn {
 .field > .check {
   padding: 4px 0;
 }
+
+/* ---------- age guide ---------- */
+
+.agetable {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 8px 0;
+  font-size: 0.85rem;
+}
+
+.agetable th,
+.agetable td {
+  padding: 4px 6px;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+}
+
+.agetable th {
+  color: var(--muted);
+  font-weight: 600;
+}

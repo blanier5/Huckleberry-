@@ -55,8 +55,21 @@ function cleanWindowPlan(raw) {
   const earlier = minutes(raw.earlier ?? 60, 0, 180);
   const trialDays = minutes(raw.trialDays ?? 3, 1, 14);
   const flex = minutes(raw.flex ?? 15, 0, 30);
+  let napMin = minutes(raw.napMin ?? 180, 0, 480);
+  let napMax = minutes(raw.napMax ?? 240, 0, 480);
+  if (napMin == null || napMax == null || napMin > napMax) {
+    napMin = 180;
+    napMax = 240;
+  }
+  const grow = ['suggest', 'auto', 'off'].includes(raw.grow) ? raw.grow : 'suggest';
   if (lead == null || earlier == null || trialDays == null || flex == null) return null;
-  const out = { windows, final: { min, max }, lead, earlier, flex, trialDays };
+  const out = { windows, final: { min, max }, lead, earlier, flex, napMin, napMax, grow, trialDays };
+  // Where growing up has taken the windows so far (see ageplan.js): the typical window and nap-goal midpoint at that point.
+  const basisWw = minutes(raw.basisWw, 30, 300);
+  const basisNap = minutes(raw.basisNap, 0, 480);
+  if (basisWw != null) out.basisWw = basisWw;
+  if (basisNap != null) out.basisNap = basisNap;
+  if (Number.isFinite(raw.growSnooze) && raw.growSnooze > 0) out.growSnooze = Math.round(raw.growSnooze);
   // The family's own bedtime window ('HH:MM' each): bedtime is held inside it. Both or neither.
   if (HHMM.test(raw.bedFrom ?? '') && HHMM.test(raw.bedTo ?? '') && raw.bedFrom < raw.bedTo) {
     out.bedFrom = raw.bedFrom;

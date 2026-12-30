@@ -198,7 +198,7 @@ test('the alert is for starting the routine, a little before sleep', () => {
 test('the plan is validated: odd values turn it off rather than being guessed at', () => {
   assert.equal(cleanSettings({ bedtime: '20:00' }).windowPlan, null, 'off for settings from before it existed');
   const good = cleanSettingsPatch({ windowPlan: { windows: [90, 95, 100, 105, 105], final: { min: 105, max: 120 }, startedAt: D(8) } }).windowPlan;
-  assert.deepEqual(good, { windows: [90, 95, 100, 105, 105], final: { min: 105, max: 120 }, lead: 10, earlier: 60, flex: 15, trialDays: 3, startedAt: D(8) });
+  assert.deepEqual(good, { windows: [90, 95, 100, 105, 105], final: { min: 105, max: 120 }, lead: 10, earlier: 60, flex: 15, napMin: 180, napMax: 240, grow: 'suggest', trialDays: 3, startedAt: D(8) });
   const bad = [
     { windows: [90, 95], final: { min: 105, max: 120 } },
     { windows: [90, 95, 100, 105, 105, 105, 105], final: { min: 105, max: 120 } },
@@ -376,7 +376,7 @@ test('only the later windows bend, never the one she is in, never by more than t
   const tight = hold(45, { flex: 5 });
   for (const nap of naps(tight)) assert.ok(Math.abs(nap.window - nap.natural) <= 5);
   // After nap 1 it is the same: the window she is in is the plan's, the rest may bend.
-  const after = planByWindows({ plan: PROTECT_PLAN, bed: B730, t0: D(9, 40), napsDone: 1, napLength: () => 45, prevKind: 'nap', prevLen: 40 });
+  const after = planByWindows({ plan: PROTECT_PLAN, bed: B730, t0: D(9, 40), napsDone: 1, napDone: 40, napLength: () => 45, prevKind: 'nap', prevLen: 40 });
   assert.equal(naps(after)[0].window, 95);
   assert.ok(Math.abs(bedOf(after).offset) <= 20);
 });
@@ -485,7 +485,65 @@ test('predict: a late wake-up keeps bedtime inside the window and says why', () 
   const own = predict({ sleeps: [night, ...nap4], baby: BABY, settings: { ...settings, windowPlan: { ...PROTECT_PLAN, bedFrom: '18:45', bedTo: '19:45' } }, now: D(18, 35) });
   assert.equal(clock([own.next, ...own.later].at(-1).at), '19:45');
   assert.ok(own.reasons.some((r) => /running past 7:45 PM/.test(r)));
-  // Under another priority nothing is bent or shortened.
+  // Under another priority windows are not bent, but 8:00 PM is still the latest bedtime.
   const cues = predict({ sleeps: [night, ...nap4], baby: BABY, settings: { ...settings, priority: 'cues' }, now: D(18, 35) });
-  assert.equal(clock([cues.next, ...cues.later].at(-1).at), '20:15');
+  assert.equal(clock([cues.next, ...cues.later].at(-1).at), '20:00');
+});
+
+/* ------------------------------------------------------------------ */
+/* Nap time, not nap count                                             */
+/* ------------------------------------------------------------------ */
+
+const goalPlan = { ...PROTECT_PLAN, napMin: 180, napMax: 240 };
+const dayFrom0 = (len) => planByWindows({ plan: goalPlan, bed: B730, t0: D(7, 30), napLength: () => len, bounds: { latest: D(20) } });
+const napTotal = (p) => naps(p).reduce((sum, n) => sum + n.len, 0);
+
+test('the aim is 3 to 4 hours of naps, however many naps that takes', () => {
+  for (const len of [40, 45, 50, 60, 75]) {
+    const p = dayFrom0(len);
+    assert.ok(napTotal(p) >= 180, `${len}-minute naps: ${naps(p).length} naps add up to ${napTotal(p)} minutes`);
+    assert.equal(Math.round(p.why.napTotal), Math.round(napTotal(p)), 'and the plan reports the same total');
+  }
+  // The count is whatever gets there: short naps need more of them, long naps fewer.
+  assert.ok(napTotal(dayFrom0(35)) >= 170, 'with 35-minute naps five of them get as close as the day allows');
+  assert.equal(naps(dayFrom0(40)).length, 5);
+  assert.equal(naps(dayFrom0(60)).length, 4);
+  assert.ok(naps(dayFrom0(90)).length <= 4);
+});
+
+test('nap time already taken today counts toward the goal', () => {
+  // Three 65-minute naps are done by 2:30 PM (195 minutes): the goal is met, so no extra nap is added just for time.
+  const met = planByWindows({ plan: goalPlan, bed: B730, t0: D(14, 30), napsDone: 3, napDone: 195, napLength: () => 45, prevKind: 'nap', prevLen: 65, bounds: { latest: D(20) } });
+  assert.ok(naps(met).length <= 1, `${naps(met).length} more naps`);
+  // The same time of day with only 60 minutes napped so far: it adds nap time to make up for it.
+  const behind = planByWindows({ plan: goalPlan, bed: B730, t0: D(13), napsDone: 3, napDone: 60, napLength: () => 45, prevKind: 'nap', prevLen: 20, bounds: { latest: D(20) } });
+  assert.ok(naps(behind).length >= 2, `${naps(behind).length} more naps`);
+  assert.ok(behind.why.napTotal >= 150, 'and they get her well toward the goal');
+});
+
+test('the 8 PM ceiling beats the nap goal: a day that cannot fit the goal says so instead of running late', () => {
+  // Woke from the first nap at 11:30 AM after a very late start: not enough day for 3 hours of naps by 8 PM.
+  const p = planByWindows({ plan: goalPlan, bed: B730, t0: D(14, 30), napsDone: 1, napDone: 30, napLength: () => 30, prevKind: 'nap', prevLen: 30, bounds: { latest: D(20) } });
+  assert.ok(bedOf(p).at <= D(20, 1), `bedtime ${clock(bedOf(p).at)}`);
+  assert.ok(p.why.napTotal < 180, 'short of the goal, honestly reported');
+});
+
+test('predict: the day\'s nap time is reported against the goal, in numbers and in words', () => {
+  const settings = { bedtime: '19:30', wake: { time: '07:30', range: 30 }, windowPlan: PROTECT_PLAN };
+  const sleeps = [night, nap(D(9), D(9, 40)), nap(D(11, 35), D(12, 20))];
+  const p = predict({ sleeps, baby: BABY, settings, now: D(12, 25) });
+  assert.equal(Math.round(p.nap.done), 85);
+  assert.ok(p.nap.projected >= 180 && p.nap.projected < 400);
+  assert.deepEqual(p.nap.goal, { min: 180, max: 240 });
+  assert.ok(p.reasons.some((r) => /^Naps today: 1h 25m so far, about .* which meets your 3h–4h goal/.test(r)), p.reasons.join('\n'));
+  assert.ok(!p.reasons.some((r) => /aim is 4|The plan has \d+ naps/.test(r)), 'no nap-count language');
+  // While she sleeps, what she has slept so far counts too.
+  const asleep = predict({ sleeps: [night, nap(D(9), D(9, 40)), { id: 'o', start: D(11, 35), end: null, kind: 'nap', notes: '' }], baby: BABY, settings, now: D(12, 5) });
+  assert.equal(Math.round(asleep.nap.done), 70);
+  assert.ok(asleep.nap.projected >= asleep.nap.done);
+});
+
+test('even a plan with the nap goal set low or high stays valid', () => {
+  assert.equal(planByWindows({ plan: { ...goalPlan, napMin: 0, napMax: 0 }, bed: B730, t0: D(7, 30), napLength: () => 45 }).items.at(-1).kind, 'bedtime');
+  assert.ok(naps(planByWindows({ plan: { ...goalPlan, napMin: 300, napMax: 360 }, bed: B730, t0: D(7, 30), napLength: () => 45, bounds: { latest: D(20) } })).length >= 5);
 });
