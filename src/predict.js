@@ -97,7 +97,16 @@ export function predict({ sleeps, baby, settings = {}, now = Date.now() }) {
   const policy = relaxPolicy(PRIORITIES[settings.priority] ?? PRIORITIES[DEFAULT_PRIORITY], strain);
   const bed = resolveBedtime({ settings, rhythm, norms, sleeps, now });
   const wake = wakeTarget({ settings, sleeps, now });
-  const windowPlan = settings.windowPlan ?? null;
+  // The plan's windows only bend to hold bedtime when bedtime is the priority (which it is unless another is chosen),
+  // and then bedtime may sit no more than 30 minutes before the target.
+  const protect = policy.key === 'protect';
+  const windowPlan = settings.windowPlan
+    ? {
+        ...settings.windowPlan,
+        flex: protect ? (settings.windowPlan.flex ?? 15) : 0,
+        earlier: protect ? Math.min(settings.windowPlan.earlier ?? 60, 30) : (settings.windowPlan.earlier ?? 60),
+      }
+    : null;
 
   const base = {
     ageMonths,
@@ -172,7 +181,17 @@ function predictAwakeByWindows(last, { now, ctx, bed, wake, done, windowPlan }) 
   }
   const bridge = items.find((i) => i.bridge);
   if (bridge) reasons.push(`The last nap is planned as a short bridge nap (about ${fmtDuration(bridge.len)}) so bedtime doesn't slip late. A longer one is fine if she takes it; the plan just recalculates.`);
-  if (Math.abs(bedItem.offset) >= 10) {
+  const bent = items.filter((i) => i.kind === 'nap' && Math.round(i.window) !== Math.round(i.natural));
+  if (bent.length) {
+    reasons.push(
+      `To hold bedtime near ${fmtClock(bedMs)}, ${bent.length === 1 ? 'a later window is' : 'later windows are'} bent a little from your plan: ${bent
+        .map((i) => `window ${i.number} is ${fmtDuration(i.window)} instead of ${fmtDuration(i.natural)}`)
+        .join(', ')}. The window you are in now is not bent.`,
+    );
+  }
+  if (windowPlan.flex > 0 && Math.abs(bedItem.offset) <= 20) {
+    reasons.push(`Bedtime lands at about ${fmtClock(bedItem.at)}, close to your ${fmtClock(bedMs)} target.`);
+  } else if (Math.abs(bedItem.offset) >= 10) {
     reasons.push(
       bedItem.offset < 0
         ? `Bedtime lands about ${fmtDuration(-bedItem.offset)} before the ${fmtClock(bedMs)} target: an earlier bedtime is preferred over adding a late nap just to push it later.`

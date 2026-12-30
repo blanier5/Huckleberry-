@@ -530,7 +530,8 @@ function viewWindowPlanCard() {
       <div class="grid2">${field('w2', 'Wake window 3', w(2))}${field('w3', 'Wake window 4', w(3))}</div>
       <div class="grid2">${field('w4', 'Window 5 and after', w(4))}${field('lead', 'Routine starts (min before)', plan.lead, 30)}</div>
       <div class="grid2">${field('fmin', 'Final window from', plan.final.min)}${field('fmax', 'to', plan.final.max)}</div>
-      <div class="grid2">${field('earlier', 'Bedtime may be earlier by up to', plan.earlier, 180)}<div></div></div>
+      <div class="grid2">${field('earlier', 'Bedtime may be earlier by up to', plan.earlier, 180)}${field('flex', 'Later windows may bend by', plan.flex ?? 15, 30)}</div>
+      <p class="muted small">With <b>Protect bedtime</b> chosen in Schedule above (it is unless you pick another), later windows bend by up to that many minutes so bedtime lands within about 15 minutes of your target, and bedtime never lands more than 30 minutes early. The window she is in right now is never bent. Set it to 0 to always follow your windows exactly.</p>
       <div class="dialog-actions">
         <button type="button" class="btn secondary" data-action="plan-restart">${plan.permanent ? `Test new windows for ${plan.trialDays} days` : `Restart the ${plan.trialDays}-day experiment`}</button>
         <button type="button" class="btn danger" data-action="plan-off">Turn off</button>
@@ -549,6 +550,7 @@ function savePlan() {
     final: { min: val('fmin'), max: val('fmax') },
     lead: val('lead'),
     earlier: val('earlier'),
+    flex: val('flex'),
   };
   const clean = cleanSettingsPatch({ windowPlan: candidate }).windowPlan;
   if (!clean) {
