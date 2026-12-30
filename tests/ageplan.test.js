@@ -109,3 +109,17 @@ test('the growth settings are validated and old plans get the defaults', () => {
   assert.deepEqual([bad.napMin, bad.napMax], [180, 240], 'a goal whose top is below its bottom falls back');
   assert.ok(!('basisWw' in bad));
 });
+
+test('7 to 9 months: 2 to 3 hours of daytime naps, both in the table and after growing up from 4 months', () => {
+  for (const m of [7, 8, 9]) assert.deepEqual(AGE_TABLE.find((r) => r.month === m).nap, [120, 180], `${m} months`);
+  for (const m of [7, 7.5, 8, 8.5, 9]) assert.deepEqual(ageProfile(m).nap.map(Math.round), [120, 180], `${m} months, interpolated`);
+  // The plan from 4 months (3-4 hours) lands on 2-3 hours by 7 months and stays there through 9 months.
+  let plan = PLAN;
+  const seen = {};
+  for (let m = 4; m <= 9.01; m += 0.05) {
+    const step = growthStep({ plan, birth: BIRTH, now: AT(m) });
+    if (step.due) plan = applyGrowth(plan, step);
+    seen[Math.round(m * 2) / 2] = [plan.napMin, plan.napMax];
+  }
+  for (const m of [7, 7.5, 8, 8.5, 9]) assert.ok(Math.abs(seen[m][0] - 120) <= 5 && Math.abs(seen[m][1] - 180) <= 5, `${m} months: ${seen[m]}`);
+});

@@ -34,7 +34,8 @@ const COST = {
   tooEarly: 2, // earlier than the family said they would allow
   bridge: 25,
   hold: 1.5, // missing the bedtime target by a minute, either way, when the family wants bedtime held
-  pastLatest: 12, // per minute past the latest bedtime the family will accept: worse than coming up short on naps
+  pastLatest: 12, // per minute past the latest bedtime the family will accept...
+  pastLatestFlat: 10000, // ...and a flat penalty on top, so any day that ends in time beats any that doesn't: the ceiling is firm
   finalShort: 0.3, // a final window a minute shorter than hers, to keep bedtime from running late
   finalLong: 0.5, // or a minute longer, to keep it from coming too early
   stretch: 0.5, // making a later window a minute longer than her plan: she is already awake long, so this costs more
@@ -152,6 +153,8 @@ export function planByWindows({ t0, napsDone = 0, napDone = 0, bed, plan, napLen
 
     let cost = offset < 0 ? (protect ? COST.hold : COST.early) * -offset : (protect ? COST.hold : COST.late) * offset;
     cost += COST.stretch * stretched + COST.shrink * (bent - stretched);
+    // Half a minute of slack so rounding in a nap length can't turn an exactly-on-time day into a breach.
+    if (at > latestBed + 0.5 * MIN) cost += COST.pastLatestFlat;
     if (at > latestBed) cost += (COST.pastLatest * (at - latestBed)) / MIN;
     if (protect && at < earliestBed) cost += (COST.tooEarly * (earliestBed - at)) / MIN;
     if (finalWindow < plan.final.min) cost += COST.finalShort * (plan.final.min - finalWindow);

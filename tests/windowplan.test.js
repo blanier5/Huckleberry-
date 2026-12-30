@@ -547,3 +547,54 @@ test('even a plan with the nap goal set low or high stays valid', () => {
   assert.equal(planByWindows({ plan: { ...goalPlan, napMin: 0, napMax: 0 }, bed: B730, t0: D(7, 30), napLength: () => 45 }).items.at(-1).kind, 'bedtime');
   assert.ok(naps(planByWindows({ plan: { ...goalPlan, napMin: 300, napMax: 360 }, bed: B730, t0: D(7, 30), napLength: () => 45, bounds: { latest: D(20) } })).length >= 5);
 });
+
+/* ------------------------------------------------------------------ */
+/* The 8 PM ceiling overrides everything, as the app really runs it    */
+/* ------------------------------------------------------------------ */
+
+test('through predict(): 8 PM is never passed under any priority, even with a big nap goal, however late she wakes', () => {
+  const bad = [];
+  let checked = 0;
+  for (const priority of ['protect', 'sleep', 'wake', 'cues']) {
+    for (const goal of [{ napMin: 180, napMax: 240 }, { napMin: 360, napMax: 480 }, { napMin: 0, napMax: 0 }]) {
+      const settings = { bedtime: '19:30', wake: { time: '07:30', range: 30 }, priority, windowPlan: { ...DEFAULT_WINDOW_PLAN, ...goal, startedAt: D(0) } };
+      for (const k of [0, 1, 2, 3, 4]) {
+        for (let wake = 10 * 60 + 20; wake <= 18 * 60 + 45; wake += 25) {
+          // k - 1 earlier naps of 30 minutes, then the last nap ends at `wake`, 40 minutes long
+          const sleeps = [night];
+          for (let i = 0; i < k - 1; i++) sleeps.push(nap(D(8 + i), D(8, 30) + i * HOUR));
+          if (k) sleeps.push(nap(D(0) + (wake - 40) * MIN, D(0) + wake * MIN));
+          if (k && sleeps.length > 1 && sleeps.at(-2).end > sleeps.at(-1).start) continue;
+          const p = predict({ sleeps, baby: BABY, settings, now: D(0) + (wake + 3) * MIN });
+          const bed = [p.next, ...p.later].at(-1);
+          checked++;
+          if (bed.kind !== 'bedtime' || bed.at > D(20) + 30_000) bad.push(`${priority} goal ${goal.napMin} k=${k} woke ${clock(D(0) + wake * MIN)}: ${bed.kind} ${clock(bed.at)}`);
+        }
+      }
+    }
+  }
+  assert.ok(checked > 300, `only ${checked} cases ran`);
+  assert.deepEqual(bad, []);
+});
+
+test('through predict() while she is asleep: the plan for after waking holds the 8 PM ceiling too', () => {
+  const bad = [];
+  for (const priority of ['protect', 'cues']) {
+    const settings = { bedtime: '19:30', wake: { time: '07:30', range: 30 }, priority, windowPlan: { ...DEFAULT_WINDOW_PLAN, napMin: 360, napMax: 480, startedAt: D(0) } };
+    for (let start = 13 * 60; start <= 17 * 60 + 30; start += 30) {
+      const sleeps = [night, nap(D(9), D(9, 40)), { id: 'o', start: D(0) + start * MIN, end: null, kind: 'nap', notes: '' }];
+      const p = predict({ sleeps, baby: BABY, settings, now: D(0) + (start + 15) * MIN });
+      if (p.expectedWake > D(18, 45)) continue;
+      const bed = p.after.at(-1);
+      if (bed.kind !== 'bedtime' || bed.at > D(20) + 30_000) bad.push(`${priority} napping from ${clock(D(0) + start * MIN)}: ${bed.kind} ${clock(bed.at)}`);
+    }
+  }
+  assert.deepEqual(bad, []);
+});
+
+test('a bedtime set later than 8 PM is still the family\'s own call: the ceiling is 8 PM or the target, whichever is later', () => {
+  const settings = { bedtime: '20:30', wake: { time: '07:30', range: 30 }, windowPlan: { ...DEFAULT_WINDOW_PLAN, startedAt: D(0) } };
+  const p = predict({ sleeps: [night], baby: BABY, settings, now: D(7, 40) });
+  const bed = [p.next, ...p.later].at(-1);
+  assert.ok(bed.at <= D(20, 31), clock(bed.at));
+});
