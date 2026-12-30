@@ -519,6 +519,12 @@ function viewWindowPlanCard() {
     </section>`;
   }
   const w = (i) => plan.windows[Math.min(i, plan.windows.length - 1)];
+  const target = parseHHMM(store.state.settings.bedtime ?? '');
+  const bedBand = plan.bedFrom
+    ? { from: plan.bedFrom, to: plan.bedTo }
+    : target == null
+      ? { from: '', to: '' }
+      : { from: toHHMM(target - Math.min(plan.earlier, 30)), to: toHHMM(target + 30) };
   const field = (key, label, value, max = 240) =>
     `<label class="field"><span>${label}</span><input type="number" inputmode="numeric" min="0" max="${max}" step="5" data-p="${key}" value="${value}"></label>`;
   return `
@@ -531,6 +537,11 @@ function viewWindowPlanCard() {
       <div class="grid2">${field('w4', 'Window 5 and after', w(4))}${field('lead', 'Routine starts (min before)', plan.lead, 30)}</div>
       <div class="grid2">${field('fmin', 'Final window from', plan.final.min)}${field('fmax', 'to', plan.final.max)}</div>
       <div class="grid2">${field('earlier', 'Bedtime may be earlier by up to', plan.earlier, 180)}${field('flex', 'Later windows may bend by', plan.flex ?? 15, 30)}</div>
+      <div class="grid2">
+        <label class="field"><span>Earliest bedtime</span><input type="time" data-p="bedFrom" value="${esc(bedBand.from)}"></label>
+        <label class="field"><span>Latest bedtime</span><input type="time" data-p="bedTo" value="${esc(bedBand.to)}"></label>
+      </div>
+      <p class="muted small">Bedtime is held between these, as close to your desired bedtime as it can be, even if that means a shorter last stretch awake. Left as they are, they are 30 minutes either side of the desired bedtime in Schedule above.</p>
       <p class="muted small">With <b>Protect bedtime</b> chosen in Schedule above (it is unless you pick another), later windows bend by up to that many minutes so bedtime lands within about 15 minutes of your target, and bedtime never lands more than 30 minutes early. The window she is in right now is never bent. Set it to 0 to always follow your windows exactly.</p>
       <div class="dialog-actions">
         <button type="button" class="btn secondary" data-action="plan-restart">${plan.permanent ? `Test new windows for ${plan.trialDays} days` : `Restart the ${plan.trialDays}-day experiment`}</button>
@@ -552,6 +563,21 @@ function savePlan() {
     earlier: val('earlier'),
     flex: val('flex'),
   };
+  // The bedtime window is only stored when it differs from "30 minutes either side of the desired bedtime".
+  const from = document.querySelector('#windowplan [data-p="bedFrom"]')?.value ?? '';
+  const to = document.querySelector('#windowplan [data-p="bedTo"]')?.value ?? '';
+  const target = parseHHMM(store.state.settings.bedtime ?? '');
+  const isDefault = target != null && from === toHHMM(target - Math.min(candidate.earlier, 30)) && to === toHHMM(target + 30);
+  delete candidate.bedFrom;
+  delete candidate.bedTo;
+  if (from && to && !isDefault) {
+    if (from >= to) {
+      toast('The earliest bedtime has to be before the latest.');
+      return;
+    }
+    candidate.bedFrom = from;
+    candidate.bedTo = to;
+  }
   const clean = cleanSettingsPatch({ windowPlan: candidate }).windowPlan;
   if (!clean) {
     toast('Check the numbers: windows are 30 to 240 minutes, and the final window needs a "from" no bigger than its "to".');

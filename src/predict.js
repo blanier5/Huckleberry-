@@ -1,4 +1,4 @@
-import { MIN, HOUR, DAY, atTime, clamp, ageInMonths, fmtAge, fmtClock, fmtDuration, minutesOfDay, startOfDay } from './time.js';
+import { MIN, HOUR, DAY, atTime, clamp, ageInMonths, fmtAge, fmtClock, fmtDuration, minutesOfDay, parseHHMM, startOfDay } from './time.js';
 import { ageNorms } from './norms.js';
 import { learnRhythm, napQuality, windowPrior, napLenPrior } from './learn.js';
 import { planDay, latestWake, sweetSpotHalf, PRIORITIES, DEFAULT_PRIORITY } from './planner.js';
@@ -149,6 +149,12 @@ function decoratePlan(items) {
   }));
 }
 
+/** The family's own earliest and latest bedtime, as times on the day of `anchor`, when they gave them. */
+function bedBounds(windowPlan, anchor) {
+  if (!windowPlan.bedFrom || !windowPlan.bedTo) return {};
+  return { earliest: atTime(anchor, parseHHMM(windowPlan.bedFrom)), latest: atTime(anchor, parseHHMM(windowPlan.bedTo)) };
+}
+
 function predictAwakeByWindows(last, { now, ctx, bed, wake, done, windowPlan }) {
   const t0 = last.end;
   const prevKind = last.kind === 'night' ? 'night' : 'nap';
@@ -157,7 +163,8 @@ function predictAwakeByWindows(last, { now, ctx, bed, wake, done, windowPlan }) 
   const k = napsSoFar(done, now);
   const bedMs = atTime(t0, bed.bedMin);
 
-  const plan = planByWindows({ t0, napsDone: k, bed: bedMs, plan: windowPlan, napLength: ctx.napLength, prevLen, prevKind, prevMood });
+  const bounds = bedBounds(windowPlan, t0);
+  const plan = planByWindows({ t0, napsDone: k, bed: bedMs, plan: windowPlan, napLength: ctx.napLength, prevLen, prevKind, prevMood, bounds });
   const items = decoratePlan(plan.items);
   const next = items[0];
   const bedItem = items[items.length - 1];
@@ -188,6 +195,13 @@ function predictAwakeByWindows(last, { now, ctx, bed, wake, done, windowPlan }) 
         .map((i) => `window ${i.number} is ${fmtDuration(i.window)} instead of ${fmtDuration(i.natural)}`)
         .join(', ')}. The window you are in now is not bent.`,
     );
+  }
+  if (windowPlan.flex > 0 && bedItem.window < windowPlan.final.min - 1) {
+    reasons.push(
+      `To keep bedtime from running past ${fmtClock(bounds.latest ?? bedMs + 30 * MIN)}, the last stretch awake is ${fmtDuration(bedItem.window)} instead of your ${fmtDuration(windowPlan.final.min)}–${fmtDuration(windowPlan.final.max)}.`,
+    );
+  } else if (windowPlan.flex > 0 && bedItem.window > windowPlan.final.max + 1) {
+    reasons.push(`To keep bedtime from coming before ${fmtClock(bounds.earliest ?? bedMs - windowPlan.earlier * MIN)}, the last stretch awake is ${fmtDuration(bedItem.window)}, a little over your ${fmtDuration(windowPlan.final.max)}.`);
   }
   if (windowPlan.flex > 0 && Math.abs(bedItem.offset) <= 20) {
     reasons.push(`Bedtime lands at about ${fmtClock(bedItem.at)}, close to your ${fmtClock(bedMs)} target.`);
@@ -342,7 +356,7 @@ function predictAsleep(ongoing, { now, norms, rhythm, policy, ctx, bed, wake, do
     }
     const resume = Math.max(expectedWake, now);
     const after = windowPlan
-      ? decoratePlan(planByWindows({ t0: resume, napsDone: 0, bed: bedMs, plan: windowPlan, napLength: ctx.napLength, prevKind: 'night' }).items)
+      ? decoratePlan(planByWindows({ t0: resume, napsDone: 0, bed: bedMs, plan: windowPlan, napLength: ctx.napLength, prevKind: 'night', bounds: bedBounds(windowPlan, bedMs) }).items)
       : decorate(planDay({ t0: resume, bed: bedMs, prevKind: 'night', napsDone: 0, ctx, policy }).items, ctx);
     const notes = [];
     if (strain.relaxed && now >= (range ? range.lowMs : expectedWake) - 30 * MIN) {
@@ -382,6 +396,7 @@ function predictAsleep(ongoing, { now, norms, rhythm, policy, ctx, bed, wake, do
       prevLen: (naturalWake - ongoing.start) / MIN,
       prevKind: 'nap',
       prevMood: ongoing.flags?.mood ?? null,
+      bounds: bedBounds(windowPlan, bedMs),
     });
     const after = decoratePlan(wp.items);
     const notes = [];

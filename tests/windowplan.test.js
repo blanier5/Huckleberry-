@@ -418,3 +418,74 @@ test('predict: bedtime is held by default, explained, and left alone when anothe
   assert.equal(p.reasons.some((r) => /bent a little from your plan/.test(r)), bent);
   assert.ok(p.reasons.some((r) => /close to your 7:30 PM target|Bedtime lands/.test(r)));
 });
+
+/* ------------------------------------------------------------------ */
+/* Never later than the latest bedtime                                 */
+/* ------------------------------------------------------------------ */
+
+const lateWake = (wakeAt, over = {}, extra = {}) =>
+  planByWindows({ plan: { ...PROTECT_PLAN, ...over }, bed: B730, t0: wakeAt, napsDone: 4, napLength: () => 45, prevKind: 'nap', prevLen: 45, ...extra });
+
+test('waking late from a nap does not push bedtime past 8: the last stretch awake gets shorter instead', () => {
+  const at630 = lateWake(D(18, 30));
+  assert.equal(clock(bedOf(at630).at), '20:00');
+  assert.equal(Math.round(bedOf(at630).window), 90, 'the final window is 90 minutes, not 105');
+  assert.equal(naps(at630).length, 0);
+  assert.equal(Math.round(bedOf(lateWake(D(18, 45))).window), 75);
+  assert.equal(clock(bedOf(lateWake(D(18, 45))).at), '20:00');
+  assert.equal(Math.round(bedOf(lateWake(D(19, 0))).window), 60);
+  assert.equal(clock(bedOf(lateWake(D(19, 0))).at), '20:00');
+  // Waking after 7 PM there is nothing left to give: at least an hour awake.
+  assert.equal(clock(bedOf(lateWake(D(19, 15))).at), '20:15');
+  // The way it was: fixed windows put bedtime at 8:15 for a 6:30 wake.
+  assert.equal(clock(bedOf(lateWake(D(18, 30), { flex: 0 })).at), '20:15');
+});
+
+test('no wake-up before 6:45 PM, after any number of naps, makes bedtime later than 8 with a 7:30 target', () => {
+  const bad = [];
+  for (const k of [0, 1, 2, 3, 4, 5]) {
+    for (let t = 8 * 60; t <= 18 * 60 + 45; t += 15) {
+      for (const len of [30, 35, 45, 60, 75]) {
+        const p = planByWindows({ plan: PROTECT_PLAN, bed: B730, t0: D(0) + t * MIN, napsDone: k, napLength: () => len, prevKind: k ? 'nap' : 'night', prevLen: len });
+        if (bedOf(p).at > D(20, 1)) bad.push(`k=${k} wake ${clock(D(0) + t * MIN)} naps ${len}: ${clock(bedOf(p).at)}`);
+      }
+    }
+  }
+  assert.deepEqual(bad, []);
+});
+
+test('the family can set their own earliest and latest bedtime, and the target moves nothing past them', () => {
+  // A target of 8:00 would allow 8:30 by default; a latest of 8:00 holds it there.
+  const eight = D(20);
+  const dflt = planByWindows({ plan: PROTECT_PLAN, bed: eight, t0: D(18, 40), napsDone: 4, napLength: () => 45, prevKind: 'nap', prevLen: 45 });
+  const capped = planByWindows({ plan: PROTECT_PLAN, bed: eight, t0: D(18, 40), napsDone: 4, napLength: () => 45, prevKind: 'nap', prevLen: 45, bounds: { earliest: D(19), latest: D(20) } });
+  assert.equal(clock(bedOf(dflt).at), '20:25', 'the default latest is 30 minutes past the target');
+  assert.equal(clock(bedOf(capped).at), '20:00');
+  assert.equal(Math.round(bedOf(capped).window), 80);
+});
+
+test('the bedtime window is validated: both times, earliest first, or neither', () => {
+  const ok = cleanSettingsPatch({ windowPlan: { ...PLAN, bedFrom: '19:00', bedTo: '20:00' } }).windowPlan;
+  assert.equal(ok.bedFrom, '19:00');
+  assert.equal(ok.bedTo, '20:00');
+  for (const bad of [{ bedFrom: '19:00' }, { bedTo: '20:00' }, { bedFrom: '20:00', bedTo: '19:00' }, { bedFrom: '7pm', bedTo: '8pm' }, { bedFrom: '19:00', bedTo: '19:00' }]) {
+    const plan = cleanSettingsPatch({ windowPlan: { ...PLAN, ...bad } }).windowPlan;
+    assert.ok(plan && !('bedFrom' in plan) && !('bedTo' in plan), `${JSON.stringify(bad)} is dropped, the plan stays`);
+  }
+});
+
+test('predict: a late wake-up keeps bedtime inside the window and says why', () => {
+  const nap4 = [nap(D(9), D(9, 45)), nap(D(11, 40), D(12, 25)), nap(D(14, 10), D(14, 55)), nap(D(17, 45), D(18, 30))];
+  const settings = { bedtime: '19:30', wake: { time: '07:30', range: 30 }, windowPlan: PROTECT_PLAN };
+  const p = predict({ sleeps: [night, ...nap4], baby: BABY, settings, now: D(18, 35) });
+  const bed = [p.next, ...p.later].at(-1);
+  assert.equal(clock(bed.at), '20:00');
+  assert.ok(p.reasons.some((r) => /To keep bedtime from running past 8:00 PM, the last stretch awake is 1h 30m instead of your 1h 45m–2h/.test(r)), p.reasons.join('\n'));
+  // With their own latest bedtime of 7:45 the same day is held there, and the explanation names it.
+  const own = predict({ sleeps: [night, ...nap4], baby: BABY, settings: { ...settings, windowPlan: { ...PROTECT_PLAN, bedFrom: '18:45', bedTo: '19:45' } }, now: D(18, 35) });
+  assert.equal(clock([own.next, ...own.later].at(-1).at), '19:45');
+  assert.ok(own.reasons.some((r) => /running past 7:45 PM/.test(r)));
+  // Under another priority nothing is bent or shortened.
+  const cues = predict({ sleeps: [night, ...nap4], baby: BABY, settings: { ...settings, priority: 'cues' }, now: D(18, 35) });
+  assert.equal(clock([cues.next, ...cues.later].at(-1).at), '20:15');
+});
