@@ -54,8 +54,9 @@ function cleanWindowPlan(raw) {
   const lead = minutes(raw.lead ?? 10, 0, 30);
   const earlier = minutes(raw.earlier ?? 60, 0, 180);
   const trialDays = minutes(raw.trialDays ?? 3, 1, 14);
-  if (lead == null || earlier == null || trialDays == null) return null;
-  const out = { windows, final: { min, max }, lead, earlier, trialDays };
+  const flex = minutes(raw.flex ?? 15, 0, 30);
+  if (lead == null || earlier == null || trialDays == null || flex == null) return null;
+  const out = { windows, final: { min, max }, lead, earlier, flex, trialDays };
   if (Number.isFinite(raw.startedAt) && raw.startedAt > 0) out.startedAt = Math.round(raw.startedAt);
   if (raw.permanent === true) out.permanent = true; // the trial is over and these are the family's windows
   return out;

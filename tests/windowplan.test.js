@@ -11,7 +11,8 @@ import { at } from './helpers.js';
 const D = (h, m = 0) => at(2026, 12, 3, h, m);
 const BED = D(20);
 const clock = (ms) => new Date(ms).toTimeString().slice(0, 5);
-const PLAN = { ...DEFAULT_WINDOW_PLAN, startedAt: D(0) };
+const PLAN = { ...DEFAULT_WINDOW_PLAN, flex: 0, startedAt: D(0) }; // windows followed exactly
+const PROTECT_PLAN = { ...DEFAULT_WINDOW_PLAN, startedAt: D(0) }; // later windows may bend to hold bedtime
 const plan = (args) => planByWindows({ plan: PLAN, bed: BED, napLength: () => 45, ...args });
 const naps = (p) => p.items.filter((i) => i.kind === 'nap');
 const bedOf = (p) => p.items.at(-1);
@@ -197,7 +198,7 @@ test('the alert is for starting the routine, a little before sleep', () => {
 test('the plan is validated: odd values turn it off rather than being guessed at', () => {
   assert.equal(cleanSettings({ bedtime: '20:00' }).windowPlan, null, 'off for settings from before it existed');
   const good = cleanSettingsPatch({ windowPlan: { windows: [90, 95, 100, 105, 105], final: { min: 105, max: 120 }, startedAt: D(8) } }).windowPlan;
-  assert.deepEqual(good, { windows: [90, 95, 100, 105, 105], final: { min: 105, max: 120 }, lead: 10, earlier: 60, trialDays: 3, startedAt: D(8) });
+  assert.deepEqual(good, { windows: [90, 95, 100, 105, 105], final: { min: 105, max: 120 }, lead: 10, earlier: 60, flex: 15, trialDays: 3, startedAt: D(8) });
   const bad = [
     { windows: [90, 95], final: { min: 105, max: 120 } },
     { windows: [90, 95, 100, 105, 105, 105, 105], final: { min: 105, max: 120 } },
@@ -206,6 +207,7 @@ test('the plan is validated: odd values turn it off rather than being guessed at
     { windows: [90, 95, 100], final: { min: 120, max: 105 } },
     { windows: [90, 95, 100], final: {} },
     { windows: [90, 95, 100], final: { min: 105, max: 120 }, lead: 90 },
+    { windows: [90, 95, 100], final: { min: 105, max: 120 }, flex: 60 },
     'plan',
     null,
   ];
@@ -344,4 +346,75 @@ test('once kept, the explanation stops calling them an experiment; the plan itse
   assert.equal(trial.windowPlan.permanent, false);
   assert.deepEqual(kept.next, trial.next, 'same times either way');
   assert.deepEqual(kept.later, trial.later);
+});
+
+/* ------------------------------------------------------------------ */
+/* Protecting bedtime: later windows bend a little to hold it          */
+/* ------------------------------------------------------------------ */
+
+const B730 = D(19, 30);
+const hold = (len, over = {}) => planByWindows({ plan: { ...PROTECT_PLAN, ...over }, bed: B730, t0: D(7, 30), napLength: () => len });
+
+test('with a 7:30 target, bedtime stays near 7:30 whatever length her naps were', () => {
+  for (let len = 25; len <= 80; len += 5) {
+    const p = hold(len);
+    assert.ok(Math.abs(bedOf(p).offset) <= 20, `${len}-minute naps: bedtime ${clock(bedOf(p).at)} (${Math.round(bedOf(p).offset)} min off)`);
+    assert.ok(bedOf(p).at >= D(19, 0) && bedOf(p).at <= D(20, 0), `${len}-minute naps stay between 7 and 8`);
+  }
+  // Without bending, the same days drift from before 6:30 to past 8.
+  const drift = [25, 30, 35, 40, 45, 80].map((len) => bedOf(plan({ t0: D(7, 30), bed: B730, napLength: () => len })).at);
+  assert.ok(Math.min(...drift) < D(19, 0) && Math.max(...drift) > D(19, 50), drift.map(clock).join(' '));
+});
+
+test('only the later windows bend, never the one she is in, never by more than the limit', () => {
+  for (const len of [30, 40, 45, 70, 80]) {
+    const p = hold(len);
+    const n = naps(p);
+    assert.equal(n[0].window, n[0].natural, `${len}m: the first window is the plan's`);
+    for (const nap of n) assert.ok(Math.abs(nap.window - nap.natural) <= 15, `${len}m: window ${nap.number} bent ${nap.window - nap.natural}`);
+  }
+  const tight = hold(45, { flex: 5 });
+  for (const nap of naps(tight)) assert.ok(Math.abs(nap.window - nap.natural) <= 5);
+  // After nap 1 it is the same: the window she is in is the plan's, the rest may bend.
+  const after = planByWindows({ plan: PROTECT_PLAN, bed: B730, t0: D(9, 40), napsDone: 1, napLength: () => 45, prevKind: 'nap', prevLen: 40 });
+  assert.equal(naps(after)[0].window, 95);
+  assert.ok(Math.abs(bedOf(after).offset) <= 20);
+});
+
+test('windows are only bent as far as needed: a day that already lands on time follows the plan exactly', () => {
+  const p = hold(55);
+  assert.deepEqual(naps(p).map((n) => n.window), [90, 95, 100, 105]);
+  assert.ok(Math.abs(bedOf(p).offset) <= 15);
+});
+
+test('with the limit at 0 the windows are followed exactly', () => {
+  const p = hold(45, { flex: 0 });
+  assert.deepEqual(naps(p).map((n) => n.window), [90, 95, 100, 105]);
+  assert.ok(bedOf(p).offset < -15, 'and bedtime is allowed to drift early, as before');
+});
+
+test('stretching a window costs more than shrinking one, so a short-nap day gets five naps rather than very long windows', () => {
+  const p = hold(35);
+  assert.equal(naps(p).length, 5);
+  assert.ok(naps(p).every((n) => n.window <= n.natural), 'no window stretched');
+  assert.ok(Math.abs(bedOf(p).offset) <= 20);
+});
+
+test('predict: bedtime is held by default, explained, and left alone when another priority is chosen', () => {
+  const settings = { bedtime: '19:30', wake: { time: '07:30', range: 30 }, windowPlan: PROTECT_PLAN };
+  const wake = D(7, 30);
+  const sleeps = [{ id: 'n', start: wake - 11 * HOUR, end: wake, kind: 'night', notes: '' }];
+  const p = predict({ sleeps, baby: BABY, settings, now: wake + 10 * MIN });
+  const bedIn = (pp) => [pp.next, ...pp.later].at(-1);
+  assert.equal(bedIn(p).kind, 'bedtime');
+  assert.ok(Math.abs(bedIn(p).offset) <= 20, `${clock(bedIn(p).at)}`);
+  // The same day under another priority follows the windows exactly.
+  const cues = predict({ sleeps, baby: BABY, settings: { ...settings, priority: 'cues' }, now: wake + 10 * MIN });
+  assert.deepEqual([cues.next, ...cues.later].filter((i) => i.kind === 'nap').map((n) => n.window), [90, 95, 100, 105, 105].slice(0, [cues.next, ...cues.later].filter((i) => i.kind === 'nap').length));
+  assert.ok(!cues.reasons.some((r) => /bent a little/.test(r)));
+  // With her real nap lengths unknown the prior decides; find a day that needs bending and check the explanation.
+  const wins = (pp) => [pp.next, ...pp.later].filter((i) => i.kind === 'nap').map((n) => Math.round(n.window));
+  const bent = wins(p).some((w, i) => w !== [90, 95, 100, 105, 105][i]);
+  assert.equal(p.reasons.some((r) => /bent a little from your plan/.test(r)), bent);
+  assert.ok(p.reasons.some((r) => /close to your 7:30 PM target|Bedtime lands/.test(r)));
 });

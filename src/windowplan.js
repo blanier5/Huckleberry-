@@ -21,6 +21,7 @@ export const BRIDGE_LEN = 20; // a bridge nap is 15-25 minutes
 const MAX_NAPS = 10;
 const SHORT_NAP = 30; // minutes; only a nap this short that she woke from fussy shortens the next window
 const SHORTEN_BY = 10;
+const HOLD = 15; // minutes either side of the target that count as holding bedtime when it is protected
 
 /** How much each way the plan can miss its bedtime target costs, in "minutes" of badness. */
 const COST = {
@@ -28,6 +29,9 @@ const COST = {
   late: 1.5,
   tooEarly: 2, // earlier than the family said they would allow
   bridge: 25,
+  hold: 1.5, // missing the bedtime target by a minute, either way, when the family wants bedtime held
+  stretch: 0.5, // making a later window a minute longer than her plan: she is already awake long, so this costs more
+  shrink: 0.2, // making it a minute shorter: cheaper than missing bedtime, dearer than not bending
   missingNap: 40, // per nap fewer than 4
   extraNap: [0, 0, 0, 0, 0, 20, 60, 120, 200, 300, 400], // by total naps in the day: a fifth is cheap, a sixth is not
 };
@@ -37,6 +41,7 @@ export const DEFAULT_WINDOW_PLAN = {
   final: { min: 105, max: 120 },
   lead: 10, // start the routine this many minutes before the predicted sleep
   earlier: 60, // bedtime may land up to this many minutes before the target
+  flex: 15, // when bedtime is protected, each later window may bend this many minutes to hold it (0 = never)
   trialDays: 3,
 };
 
@@ -63,12 +68,15 @@ export const windowAfter = (plan, napsDone) => plan.windows[Math.min(napsDone, p
 export function planByWindows({ t0, napsDone = 0, bed, plan, napLength, prevLen = null, prevKind = 'night', prevMood = null }) {
   const lead = plan.lead * MIN;
   const earliestBed = bed - plan.earlier * MIN;
+  const flex = Math.max(0, plan.flex ?? 0);
 
-  const simulate = (total, bridge) => {
+  // `shifts[j]` bends window j (minutes). Only windows after the next one ever bend: the next one is the
+  // one she is in right now.
+  const simulate = (total, bridge, shifts = {}) => {
     let t = t0;
     const naps = [];
     for (let j = napsDone; j < total; j++) {
-      let window = windowAfter(plan, j);
+      let window = windowAfter(plan, j) + (shifts[j] ?? 0);
       // A short nap does not shorten the next window by itself. Only one she woke fussy from does, a little.
       if (j === napsDone && prevKind === 'nap' && prevLen != null && prevLen < SHORT_NAP && prevMood === 'fussy') {
         window = Math.max(60, window - SHORTEN_BY);
@@ -93,17 +101,37 @@ export function planByWindows({ t0, napsDone = 0, bed, plan, napLength, prevLen 
   };
 
   const evaluate = (total, bridge) => {
-    const sim = simulate(total, bridge);
+    const shifts = {};
+    let sim = simulate(total, bridge, shifts);
+    const flexible = [];
+    for (let j = napsDone + 1; j < total; j++) flexible.push(j);
+    if (flex > 0 && flexible.length) {
+      // Protecting bedtime: if the day would end outside the range her final window can reach from the target,
+      // spread the difference over the later windows, a little each (never more than `flex`).
+      // Bedtime within HOLD of the target is held; the windows only bend as far as that edge, no further.
+      const lo = bed - (HOLD + plan.final.max) * MIN;
+      const hi = bed + (HOLD - plan.final.min) * MIN;
+      for (let pass = 0; pass < 3; pass++) {
+        const delta = (clamp(sim.finalWake, lo, hi) - sim.finalWake) / MIN;
+        if (Math.abs(delta) < 0.5) break;
+        for (const j of flexible) shifts[j] = Math.round(clamp((shifts[j] ?? 0) + delta / flexible.length, -flex, flex));
+        sim = simulate(total, bridge, shifts);
+      }
+    }
+    const bent = flexible.reduce((sum, j) => sum + Math.abs(shifts[j] ?? 0), 0);
+    const stretched = flexible.reduce((sum, j) => sum + Math.max(0, shifts[j] ?? 0), 0);
     const bedMin = sim.finalWake + plan.final.min * MIN;
     const bedMax = sim.finalWake + plan.final.max * MIN;
     const at = clamp(bed, bedMin, bedMax);
     const offset = (at - bed) / MIN;
-    let cost = offset < 0 ? COST.early * -offset : COST.late * offset;
+    const protect = flex > 0;
+    let cost = offset < 0 ? (protect ? COST.hold : COST.early) * -offset : (protect ? COST.hold : COST.late) * offset;
+    cost += COST.stretch * stretched + COST.shrink * (bent - stretched);
     if (at < earliestBed) cost += (COST.tooEarly * (earliestBed - at)) / MIN;
     cost += COST.extraNap[Math.min(total, MAX_NAPS)] ?? 400;
     cost += COST.missingNap * Math.max(0, 4 - total);
     if (bridge) cost += COST.bridge;
-    return { total, bridge, sim, at, offset, cost, bedMin, bedMax };
+    return { total, bridge, sim, at, offset, cost, bedMin, bedMax, bent };
   };
 
   let best = null;
@@ -135,7 +163,7 @@ export function planByWindows({ t0, napsDone = 0, bed, plan, napLength, prevLen 
     windowPct: 0,
     landing: best.at,
     overshoot: best.offset,
-    why: { totalNaps: best.total, bridge: best.bridge, offset: best.offset, finalWake: best.sim.finalWake, bedMin: best.bedMin, bedMax: best.bedMax },
+    why: { totalNaps: best.total, bridge: best.bridge, offset: best.offset, finalWake: best.sim.finalWake, bedMin: best.bedMin, bedMax: best.bedMax, bent: best.bent },
   };
 }
 
