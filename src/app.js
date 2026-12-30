@@ -7,7 +7,8 @@ import { PRIORITIES } from './planner.js';
 import { PACES, RANGES, DEFAULT_PACE, recentBedtime, recentWake } from './shift.js';
 import { REASONS, SETTLE_LABELS, activeRecovery, reasonLabels } from './recovery.js';
 import { createAlerts } from './alerts.js';
-import { DEFAULT_WINDOW_PLAN, evaluateWindowPlan } from './windowplan.js';
+import { DEFAULT_WINDOW_PLAN, DEFAULT_LATEST_BED, evaluateWindowPlan } from './windowplan.js';
+import { AGE_TABLE, SOURCES, growthStep, applyGrowth, ageProfile, LAST_MONTH } from './ageplan.js';
 import { cleanSettingsPatch } from './settings.js';
 import { describeTiming as timing } from './timing.js';
 import {
@@ -270,7 +271,7 @@ function viewToday() {
       </section>`);
     out.push(viewRecoveryCard(p));
     if (p.after?.length) {
-      out.push(`<section class="card"><h2>After waking</h2><ul class="rows">${planRows(p.after)}</ul></section>`);
+      out.push(`<section class="card"><h2>After waking</h2>${p.nap ? `<p class="muted small" style="margin:-4px 0 6px">${esc(napLine(p))}</p>` : ''}<ul class="rows">${planRows(p.after)}</ul></section>`);
     }
   } else if (p.mode === 'awake') {
     const { next } = p;
@@ -302,7 +303,7 @@ function viewToday() {
         <p class="muted small" style="margin-top:10px">${basisChip(p)}</p>
       </details>
       ${viewRecoveryCard(p)}
-      <section class="card"><h2>Today's plan</h2><ul class="rows">${planRows([next, ...p.later])}</ul></section>`);
+      <section class="card"><h2>Today's plan</h2>${p.nap ? `<p class="muted small" style="margin:-4px 0 6px">${esc(napLine(p))}</p>` : ''}<ul class="rows">${planRows([next, ...p.later])}</ul></section>`);
   } else if (p.mode === 'night-awake') {
     out.push(`
       <section class="hero" aria-label="Night waking">
@@ -328,6 +329,7 @@ function viewToday() {
       </section>`);
   }
 
+  out.push(viewGrowthCard(now));
   out.push(viewExperimentCard(now));
   out.push(`
     <section class="card">
@@ -494,6 +496,86 @@ function viewScheduleCard() {
 }
 
 /** Shown (and the Settings tab gets a dot) until the Supabase script has been re-run. */
+/** "Naps today: 2h 5m so far, about 3h 10m planned (goal 3h–4h)" on the family's wake-window plan. */
+function napLine(p) {
+  if (!p?.nap) return '';
+  const { done, projected, goal } = p.nap;
+  return `Naps today: ${fmtDuration(done)} so far, about ${fmtDuration(projected)} planned (goal ${fmtDuration(goal.min)}–${fmtDuration(goal.max)})`;
+}
+
+const growthNow = () => {
+  const { baby, settings } = store.state;
+  return baby && settings.windowPlan ? growthStep({ plan: settings.windowPlan, birth: baby.birth, now: Date.now() }) : null;
+};
+const windowsText = (plan) => `${plan.windows.join(', ')}, then ${plan.final.min}–${plan.final.max} minutes`;
+const signed = (m) => `${m > 0 ? '+' : '−'}${fmtDuration(Math.abs(m))}`;
+
+/** What growing up would change right now, in words. */
+function growthSummary(plan, step) {
+  const next = applyGrowth(plan, step);
+  const parts = [];
+  if (step.windowDelta) parts.push(`wake windows ${signed(step.windowDelta)} each (${windowsText(next)})`);
+  if (step.napDelta) parts.push(`nap goal ${signed(step.napDelta)} (${fmtDuration(next.napMin)}–${fmtDuration(next.napMax)} a day)`);
+  return parts.join(' and ');
+}
+
+/** "As she grows": how the plan follows her age, and what is typical at each age. */
+function viewGrowSettings(plan) {
+  const step = growthNow();
+  if (!step) return '';
+  const mode = plan.grow ?? 'suggest';
+  const age = fmtAge(step.age);
+  const status = step.beyond
+    ? `She is past ${LAST_MONTH} months, where this guide ends, so nothing more will be suggested. A move to one nap is a bigger change than shifting windows.`
+    : step.due
+      ? `At ${age} the typical window has moved on from the age these were set for: ${growthSummary(plan, step)}.`
+      : `Her windows are in line with what is typical at ${age} (about ${fmtDuration(step.profile.window)} on average, usually ${step.profile.naps[0] === step.profile.naps[1] ? step.profile.naps[0] : `${step.profile.naps[0]} to ${step.profile.naps[1]}`} naps).`;
+  const opt = (value, label) => `<option value="${value}" ${mode === value ? 'selected' : ''}>${label}</option>`;
+  const rows = AGE_TABLE.map(
+    (r) =>
+      `<tr><td>${r.month} mo</td><td>${fmtDuration(r.window)}</td><td>${fmtDuration(r.nap[0])}–${fmtDuration(r.nap[1])}</td><td>${r.naps[0] === r.naps[1] ? r.naps[0] : `${r.naps[0]}–${r.naps[1]}`}</td></tr>`,
+  ).join('');
+  return `
+      <label class="field"><span>As she grows</span><select data-p="grow">
+        ${opt('suggest', 'Suggest new windows')}${opt('auto', 'Update automatically')}${opt('off', 'Leave them alone')}
+      </select></label>
+      <p class="small">${esc(status)}</p>
+      ${step.due && !step.beyond ? `<div class="dialog-actions" style="margin-top:0"><button type="button" class="btn secondary" data-action="grow-apply">Update the windows now</button></div>` : ''}
+      <details class="small" style="margin-top:10px">
+        <summary>What is typical at each age</summary>
+        <table class="agetable"><thead><tr><th>Age</th><th>Wake window</th><th>Nap time</th><th>Naps</th></tr></thead><tbody>${rows}</tbody></table>
+        <p class="muted small">Middles of the ranges in published guides, which differ from each other, so treat them as a guide. The plan keeps her own windows and moves them by the change in the typical window. Total sleep for 4–12 months is 12–16 hours a day including naps, and bedtime is usually 6:30–8:00 PM. Sources: ${SOURCES.map(([label, url]) => `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(label)}</a>`).join('; ')}.</p>
+      </details>`;
+}
+
+/** Today: she has grown into new typical windows; one tap to follow. */
+function viewGrowthCard(now) {
+  const plan = store.state.settings.windowPlan;
+  if (!plan || (plan.grow ?? 'suggest') !== 'suggest' || (plan.growSnooze ?? 0) > now) return '';
+  const step = growthNow();
+  if (!step?.due || step.beyond) return '';
+  return `
+    <section class="card" id="growth">
+      <h2>Growing up<span class="aside">${esc(fmtAge(step.age))}</span></h2>
+      <p class="small">${esc(store.state.baby.name)} has grown into new typical windows. Suggested: ${esc(growthSummary(plan, step))}.</p>
+      <p class="muted small">Her windows keep their own shape and just move with her age. Bedtime stays as you set it.</p>
+      <div class="dialog-actions">
+        <button type="button" class="btn" data-action="grow-apply">Update her windows</button>
+        <button type="button" class="btn secondary" data-action="grow-snooze">Not yet</button>
+      </div>
+    </section>`;
+}
+
+/** With "update automatically" on, take any growth step that is due. */
+function autoGrow() {
+  const plan = store.state.settings.windowPlan;
+  if (!plan || plan.grow !== 'auto') return;
+  const step = growthNow();
+  if (!step?.due || step.beyond) return;
+  store.setSettings({ windowPlan: applyGrowth(plan, step) });
+  toast(`Updated ${store.state.baby.name}'s windows for ${fmtAge(step.age)}: ${growthSummary(plan, step)}.`);
+}
+
 // What starting the experiment also sets: the bedtime and morning wake the plan was made for.
 const PLAN_BEDTIME = '20:00';
 const PLAN_WAKE = { time: '07:30', range: 30 };
@@ -510,8 +592,9 @@ function viewWindowPlanCard() {
       <p class="muted small">Set your own wake windows instead of having Napberry learn them. It plans the day from them, recalculates after every actual nap, and after 3 days reviews how settling, nap length and mood went before suggesting any change.</p>
       <ul class="small steps">
         <li>Wake windows of ${d.windows.join(', ')} minutes, then a final window of ${d.final.min}–${d.final.max}.</li>
-        <li>Aim for 4 naps, 5 when naps run short, and a sixth only if it is really needed.</li>
-        <li>An earlier bedtime rather than a late bridge nap (a bridge nap is 15–25 minutes).</li>
+        <li>Aim for ${fmtDuration(d.napMin)}–${fmtDuration(d.napMax)} of naps a day, however many naps that takes (not a nap count).</li>
+        <li>Bedtime never later than ${fmtMinutesAsClock(DEFAULT_LATEST_BED)}. A bridge nap, if one is needed, is 15–25 minutes.</li>
+        <li>The windows grow with her: Napberry suggests new ones as she gets older.</li>
         <li>Start the routine ${d.lead} minutes before the predicted sleep.</li>
         <li>Bedtime ${fmtMinutesAsClock(parseHHMM(PLAN_BEDTIME))} and morning wake ${fmtMinutesAsClock(parseHHMM(PLAN_WAKE.time))} (±${PLAN_WAKE.range} minutes). Starting sets these too.</li>
       </ul>
@@ -524,7 +607,7 @@ function viewWindowPlanCard() {
     ? { from: plan.bedFrom, to: plan.bedTo }
     : target == null
       ? { from: '', to: '' }
-      : { from: toHHMM(target - Math.min(plan.earlier, 30)), to: toHHMM(target + 30) };
+      : { from: toHHMM(target - Math.min(plan.earlier, 30)), to: toHHMM(Math.max(DEFAULT_LATEST_BED, target)) };
   const field = (key, label, value, max = 240) =>
     `<label class="field"><span>${label}</span><input type="number" inputmode="numeric" min="0" max="${max}" step="5" data-p="${key}" value="${value}"></label>`;
   return `
@@ -536,13 +619,16 @@ function viewWindowPlanCard() {
       <div class="grid2">${field('w2', 'Wake window 3', w(2))}${field('w3', 'Wake window 4', w(3))}</div>
       <div class="grid2">${field('w4', 'Window 5 and after', w(4))}${field('lead', 'Routine starts (min before)', plan.lead, 30)}</div>
       <div class="grid2">${field('fmin', 'Final window from', plan.final.min)}${field('fmax', 'to', plan.final.max)}</div>
+      <div class="grid2">${field('napMin', 'Nap goal from (min a day)', plan.napMin ?? 180, 480)}${field('napMax', 'to', plan.napMax ?? 240, 480)}</div>
+      <p class="muted small">The aim is this much nap time in a day, however many naps that takes. A day that can't reach it before the latest bedtime says so, and no nap is ever cut short.</p>
       <div class="grid2">${field('earlier', 'Bedtime may be earlier by up to', plan.earlier, 180)}${field('flex', 'Later windows may bend by', plan.flex ?? 15, 30)}</div>
       <div class="grid2">
         <label class="field"><span>Earliest bedtime</span><input type="time" data-p="bedFrom" value="${esc(bedBand.from)}"></label>
         <label class="field"><span>Latest bedtime</span><input type="time" data-p="bedTo" value="${esc(bedBand.to)}"></label>
       </div>
-      <p class="muted small">Bedtime is held between these, as close to your desired bedtime as it can be, even if that means a shorter last stretch awake. Left as they are, they are 30 minutes either side of the desired bedtime in Schedule above.</p>
+      <p class="muted small">Bedtime is held between these, as close to your desired bedtime as it can be, even if that means a shorter last stretch awake. The latest is firm. Left as they are, the earliest is 30 minutes before the desired bedtime in Schedule above and the latest is ${fmtMinutesAsClock(DEFAULT_LATEST_BED)}.</p>
       <p class="muted small">With <b>Protect bedtime</b> chosen in Schedule above (it is unless you pick another), later windows bend by up to that many minutes so bedtime lands within about 15 minutes of your target, and bedtime never lands more than 30 minutes early. The window she is in right now is never bent. Set it to 0 to always follow your windows exactly.</p>
+      ${viewGrowSettings(plan)}
       <div class="dialog-actions">
         <button type="button" class="btn secondary" data-action="plan-restart">${plan.permanent ? `Test new windows for ${plan.trialDays} days` : `Restart the ${plan.trialDays}-day experiment`}</button>
         <button type="button" class="btn danger" data-action="plan-off">Turn off</button>
@@ -562,12 +648,15 @@ function savePlan() {
     lead: val('lead'),
     earlier: val('earlier'),
     flex: val('flex'),
+    napMin: val('napMin'),
+    napMax: val('napMax'),
+    grow: document.querySelector('#windowplan [data-p="grow"]')?.value ?? cur.grow ?? 'suggest',
   };
   // The bedtime window is only stored when it differs from "30 minutes either side of the desired bedtime".
   const from = document.querySelector('#windowplan [data-p="bedFrom"]')?.value ?? '';
   const to = document.querySelector('#windowplan [data-p="bedTo"]')?.value ?? '';
   const target = parseHHMM(store.state.settings.bedtime ?? '');
-  const isDefault = target != null && from === toHHMM(target - Math.min(candidate.earlier, 30)) && to === toHHMM(target + 30);
+  const isDefault = target != null && from === toHHMM(target - Math.min(candidate.earlier, 30)) && to === toHHMM(Math.max(DEFAULT_LATEST_BED, target));
   delete candidate.bedFrom;
   delete candidate.bedTo;
   if (from && to && !isDefault) {
@@ -580,7 +669,7 @@ function savePlan() {
   }
   const clean = cleanSettingsPatch({ windowPlan: candidate }).windowPlan;
   if (!clean) {
-    toast('Check the numbers: windows are 30 to 240 minutes, and the final window needs a "from" no bigger than its "to".');
+    toast('Check the numbers: windows are 30 to 240 minutes, and each "from" needs to be no bigger than its "to".');
     return;
   }
   store.setSettings({ windowPlan: clean });
@@ -1186,6 +1275,19 @@ const actions = {
     });
     toast('The experiment has started. Napberry will review it after 3 days.');
   },
+  'grow-apply': () => {
+    const plan = store.state.settings.windowPlan;
+    const step = growthNow();
+    if (!plan || !step?.due) return;
+    store.setSettings({ windowPlan: applyGrowth(plan, step) });
+    toast(`Updated for ${fmtAge(step.age)}.`);
+  },
+  'grow-snooze': () => {
+    const plan = store.state.settings.windowPlan;
+    if (!plan) return;
+    store.setSettings({ windowPlan: { ...plan, growSnooze: Date.now() + 7 * 24 * 60 * MIN } });
+    toast("Okay, I'll ask again in a week.");
+  },
   'plan-keep': () => {
     const cur = store.state.settings.windowPlan;
     if (!cur) return;
@@ -1459,6 +1561,7 @@ setInterval(tick, 15_000);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) {
     renderHeader();
+    autoGrow();
     tick();
   }
 });
@@ -1484,6 +1587,7 @@ else {
 }
 
 alerts.start();
+autoGrow();
 
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
   navigator.serviceWorker.register('sw.js').catch(() => {});

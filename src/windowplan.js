@@ -6,8 +6,9 @@
 //
 // The rules it follows (all of them come from the family's own plan):
 //   - the next sleep is her last wake plus the plan's window for that point in the day
-//   - aim for 4 naps; a fifth when naps run short, a sixth only when that is the better fit
-//   - an earlier bedtime beats a late bridge nap; a bridge nap, if needed, is 15-25 minutes
+//   - aim for a day's worth of nap TIME (3 to 4 hours at her age), however many naps that takes: the count
+//     is whatever reaches that goal and still ends the day by the latest bedtime
+//   - the latest bedtime (8:00 PM unless the family says otherwise) is firm; a bridge nap, if needed, is 15-25 minutes
 //   - the sleep routine starts a set number of minutes before the predicted sleep time
 //   - a short nap does not shorten the next window on its own; only a nap she woke from fussy does
 //     (a little), and clear sleepy cues are acted on by starting the routine sooner
@@ -33,13 +34,14 @@ const COST = {
   tooEarly: 2, // earlier than the family said they would allow
   bridge: 25,
   hold: 1.5, // missing the bedtime target by a minute, either way, when the family wants bedtime held
-  pastLatest: 12, // per minute past the latest bedtime the family will accept: worse than skipping a nap or two
+  pastLatest: 12, // per minute past the latest bedtime the family will accept: worse than coming up short on naps
   finalShort: 0.3, // a final window a minute shorter than hers, to keep bedtime from running late
   finalLong: 0.5, // or a minute longer, to keep it from coming too early
   stretch: 0.5, // making a later window a minute longer than her plan: she is already awake long, so this costs more
   shrink: 0.2, // making it a minute shorter: cheaper than missing bedtime, dearer than not bending
-  missingNap: 40, // per nap fewer than 4
-  extraNap: [0, 0, 0, 0, 0, 20, 60, 120, 200, 300, 400], // by total naps in the day: a fifth is cheap, a sixth is not
+  napShort: 1, // per minute the day's nap time falls short of the goal
+  napEach: 3, // a tie goes to fewer naps; there is no preference for a count otherwise
+  manyNaps: 60, // per nap beyond six: a day of tiny naps is not what is wanted either
 };
 
 export const DEFAULT_WINDOW_PLAN = {
@@ -48,8 +50,14 @@ export const DEFAULT_WINDOW_PLAN = {
   lead: 10, // start the routine this many minutes before the predicted sleep
   earlier: 60, // bedtime may land up to this many minutes before the target
   flex: 15, // when bedtime is protected, each later window may bend this many minutes to hold it (0 = never)
+  napMin: 180, // the goal for the day's nap time: 3 to 4 hours
+  napMax: 240,
+  grow: 'suggest', // as she grows: 'suggest' new windows at each step, 'auto' update them, or 'off'
   trialDays: 3,
 };
+
+/** The latest bedtime unless the family says otherwise: 8:00 PM, in minutes after midnight. */
+export const DEFAULT_LATEST_BED = 20 * 60;
 
 const hourOf = (ms) => {
   const d = new Date(ms);
@@ -63,6 +71,7 @@ export const windowAfter = (plan, napsDone) => plan.windows[Math.min(napsDone, p
  * Plan from `t0` (when she woke) to bedtime.
  *
  *   napsDone    naps already taken today (0 after the morning wake-up)
+ *   napDone     minutes of nap time already taken today (counts toward the plan's nap-time goal)
  *   bed         target bedtime (ms)
  *   plan        the window plan (see DEFAULT_WINDOW_PLAN)
  *   napLength   (hour) -> how long a nap starting then usually runs
@@ -71,12 +80,15 @@ export const windowAfter = (plan, napsDone) => plan.windows[Math.min(napsDone, p
  * Returns the same kind of items as the learned planner (naps, then a bedtime) plus `routineAt`
  * (when to start the routine), and `why` for the explanation.
  */
-export function planByWindows({ t0, napsDone = 0, bed, plan, napLength, prevLen = null, prevKind = 'night', prevMood = null, bounds = {} }) {
+export function planByWindows({ t0, napsDone = 0, napDone = 0, bed, plan, napLength, prevLen = null, prevKind = 'night', prevMood = null, bounds = {} }) {
   const lead = plan.lead * MIN;
-  // The earliest and latest bedtime the family will accept (ms), if they said; else the target minus `earlier` and plus 30 minutes.
-  const earliestBed = bounds.earliest ?? bed - plan.earlier * MIN;
-  const latestBed = bounds.latest ?? bed + LATEST * MIN;
   const flex = Math.max(0, plan.flex ?? 0);
+  const protect = flex > 0;
+  // The earliest and latest bedtime the family will accept (ms), if they said; else the target minus `earlier`
+  // and, when bedtime is protected, plus 30 minutes. A latest bedtime, once given, is firm whatever the priority.
+  const earliestBed = bounds.earliest ?? bed - plan.earlier * MIN;
+  const latestBed = bounds.latest ?? (protect ? bed + LATEST * MIN : Infinity);
+  const napMin = plan.napMin ?? 0;
 
   // `shifts[j]` bends window j (minutes). Only windows after the next one ever bend: the next one is the
   // one she is in right now.
@@ -113,7 +125,7 @@ export function planByWindows({ t0, napsDone = 0, bed, plan, napLength, prevLen 
     let sim = simulate(total, bridge, shifts);
     const flexible = [];
     for (let j = napsDone + 1; j < total; j++) flexible.push(j);
-    if (flex > 0 && flexible.length) {
+    if (protect && flexible.length) {
       // Protecting bedtime: if the day would end outside the range her final window can reach from the target,
       // spread the difference over the later windows, a little each (never more than `flex`).
       // Bedtime within HOLD of the target is held; the windows only bend as far as that edge, no further.
@@ -131,24 +143,23 @@ export function planByWindows({ t0, napsDone = 0, bed, plan, napLength, prevLen 
     const bedMin = sim.finalWake + plan.final.min * MIN;
     const bedMax = sim.finalWake + plan.final.max * MIN;
     let at = clamp(bed, bedMin, bedMax);
-    const protect = flex > 0;
-    if (protect) {
-      // Bedtime is protected: if the final window can't hold it in range, move the final window instead.
-      if (at > latestBed) at = Math.max(latestBed, sim.finalWake + FINAL_FLOOR * MIN);
-      else if (at < earliestBed) at = Math.min(earliestBed, sim.finalWake + (plan.final.max + FINAL_STRETCH) * MIN);
-    }
+    // The latest bedtime is firm: if the final window can't hold it, the final window gives (down to an hour).
+    if (at > latestBed) at = Math.max(latestBed, sim.finalWake + FINAL_FLOOR * MIN);
+    else if (protect && at < earliestBed) at = Math.min(earliestBed, sim.finalWake + (plan.final.max + FINAL_STRETCH) * MIN);
     const offset = (at - bed) / MIN;
     const finalWindow = (at - sim.finalWake) / MIN;
+    const napTotal = napDone + sim.naps.reduce((sum, n) => sum + n.len, 0);
+
     let cost = offset < 0 ? (protect ? COST.hold : COST.early) * -offset : (protect ? COST.hold : COST.late) * offset;
     cost += COST.stretch * stretched + COST.shrink * (bent - stretched);
-    if (protect && at > latestBed) cost += (COST.pastLatest * (at - latestBed)) / MIN;
+    if (at > latestBed) cost += (COST.pastLatest * (at - latestBed)) / MIN;
+    if (protect && at < earliestBed) cost += (COST.tooEarly * (earliestBed - at)) / MIN;
     if (finalWindow < plan.final.min) cost += COST.finalShort * (plan.final.min - finalWindow);
     if (finalWindow > plan.final.max) cost += COST.finalLong * (finalWindow - plan.final.max);
-    if (at < earliestBed) cost += (COST.tooEarly * (earliestBed - at)) / MIN;
-    cost += COST.extraNap[Math.min(total, MAX_NAPS)] ?? 400;
-    cost += COST.missingNap * Math.max(0, 4 - total);
+    if (napTotal < napMin) cost += COST.napShort * (napMin - napTotal);
+    cost += COST.napEach * (total - napsDone) + COST.manyNaps * Math.max(0, total - 6);
     if (bridge) cost += COST.bridge;
-    return { total, bridge, sim, at, offset, cost, bedMin, bedMax, bent };
+    return { total, bridge, sim, at, offset, cost, bedMin, bedMax, bent, napTotal };
   };
 
   let best = null;
@@ -180,7 +191,16 @@ export function planByWindows({ t0, napsDone = 0, bed, plan, napLength, prevLen 
     windowPct: 0,
     landing: best.at,
     overshoot: best.offset,
-    why: { totalNaps: best.total, bridge: best.bridge, offset: best.offset, finalWake: best.sim.finalWake, bedMin: best.bedMin, bedMax: best.bedMax, bent: best.bent },
+    why: {
+      totalNaps: best.total,
+      bridge: best.bridge,
+      offset: best.offset,
+      finalWake: best.sim.finalWake,
+      bedMin: best.bedMin,
+      bedMax: best.bedMax,
+      bent: best.bent,
+      napTotal: best.napTotal, // the day's nap time if she sleeps as predicted (minutes), counting what is already done
+    },
   };
 }
 
