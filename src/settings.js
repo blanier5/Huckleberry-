@@ -57,6 +57,11 @@ function cleanWindowPlan(raw) {
   const flex = minutes(raw.flex ?? 15, 0, 30);
   if (lead == null || earlier == null || trialDays == null || flex == null) return null;
   const out = { windows, final: { min, max }, lead, earlier, flex, trialDays };
+  // The family's own bedtime window ('HH:MM' each): bedtime is held inside it. Both or neither.
+  if (HHMM.test(raw.bedFrom ?? '') && HHMM.test(raw.bedTo ?? '') && raw.bedFrom < raw.bedTo) {
+    out.bedFrom = raw.bedFrom;
+    out.bedTo = raw.bedTo;
+  }
   if (Number.isFinite(raw.startedAt) && raw.startedAt > 0) out.startedAt = Math.round(raw.startedAt);
   if (raw.permanent === true) out.permanent = true; // the trial is over and these are the family's windows
   return out;

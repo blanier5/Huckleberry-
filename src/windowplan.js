@@ -22,6 +22,9 @@ const MAX_NAPS = 10;
 const SHORT_NAP = 30; // minutes; only a nap this short that she woke from fussy shortens the next window
 const SHORTEN_BY = 10;
 const HOLD = 15; // minutes either side of the target that count as holding bedtime when it is protected
+const LATEST = 30; // when bedtime is protected it is never planned more than this many minutes after the target...
+const FINAL_FLOOR = 60; // ...even if that means a final window as short as this (she has to be awake some time after the last nap)
+const FINAL_STRETCH = 15; // and to avoid a too-early bedtime the final window may run this much past its top
 
 /** How much each way the plan can miss its bedtime target costs, in "minutes" of badness. */
 const COST = {
@@ -30,6 +33,9 @@ const COST = {
   tooEarly: 2, // earlier than the family said they would allow
   bridge: 25,
   hold: 1.5, // missing the bedtime target by a minute, either way, when the family wants bedtime held
+  pastLatest: 12, // per minute past the latest bedtime the family will accept: worse than skipping a nap or two
+  finalShort: 0.3, // a final window a minute shorter than hers, to keep bedtime from running late
+  finalLong: 0.5, // or a minute longer, to keep it from coming too early
   stretch: 0.5, // making a later window a minute longer than her plan: she is already awake long, so this costs more
   shrink: 0.2, // making it a minute shorter: cheaper than missing bedtime, dearer than not bending
   missingNap: 40, // per nap fewer than 4
@@ -65,9 +71,11 @@ export const windowAfter = (plan, napsDone) => plan.windows[Math.min(napsDone, p
  * Returns the same kind of items as the learned planner (naps, then a bedtime) plus `routineAt`
  * (when to start the routine), and `why` for the explanation.
  */
-export function planByWindows({ t0, napsDone = 0, bed, plan, napLength, prevLen = null, prevKind = 'night', prevMood = null }) {
+export function planByWindows({ t0, napsDone = 0, bed, plan, napLength, prevLen = null, prevKind = 'night', prevMood = null, bounds = {} }) {
   const lead = plan.lead * MIN;
-  const earliestBed = bed - plan.earlier * MIN;
+  // The earliest and latest bedtime the family will accept (ms), if they said; else the target minus `earlier` and plus 30 minutes.
+  const earliestBed = bounds.earliest ?? bed - plan.earlier * MIN;
+  const latestBed = bounds.latest ?? bed + LATEST * MIN;
   const flex = Math.max(0, plan.flex ?? 0);
 
   // `shifts[j]` bends window j (minutes). Only windows after the next one ever bend: the next one is the
@@ -122,11 +130,20 @@ export function planByWindows({ t0, napsDone = 0, bed, plan, napLength, prevLen 
     const stretched = flexible.reduce((sum, j) => sum + Math.max(0, shifts[j] ?? 0), 0);
     const bedMin = sim.finalWake + plan.final.min * MIN;
     const bedMax = sim.finalWake + plan.final.max * MIN;
-    const at = clamp(bed, bedMin, bedMax);
-    const offset = (at - bed) / MIN;
+    let at = clamp(bed, bedMin, bedMax);
     const protect = flex > 0;
+    if (protect) {
+      // Bedtime is protected: if the final window can't hold it in range, move the final window instead.
+      if (at > latestBed) at = Math.max(latestBed, sim.finalWake + FINAL_FLOOR * MIN);
+      else if (at < earliestBed) at = Math.min(earliestBed, sim.finalWake + (plan.final.max + FINAL_STRETCH) * MIN);
+    }
+    const offset = (at - bed) / MIN;
+    const finalWindow = (at - sim.finalWake) / MIN;
     let cost = offset < 0 ? (protect ? COST.hold : COST.early) * -offset : (protect ? COST.hold : COST.late) * offset;
     cost += COST.stretch * stretched + COST.shrink * (bent - stretched);
+    if (protect && at > latestBed) cost += (COST.pastLatest * (at - latestBed)) / MIN;
+    if (finalWindow < plan.final.min) cost += COST.finalShort * (plan.final.min - finalWindow);
+    if (finalWindow > plan.final.max) cost += COST.finalLong * (finalWindow - plan.final.max);
     if (at < earliestBed) cost += (COST.tooEarly * (earliestBed - at)) / MIN;
     cost += COST.extraNap[Math.min(total, MAX_NAPS)] ?? 400;
     cost += COST.missingNap * Math.max(0, 4 - total);
